@@ -1,0 +1,495 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { test } from 'node:test';
+
+import {
+    buildHeatmapMatrix,
+    buildHourlyDistribution,
+    computeMergedCharacterSummary,
+    computeStreaks,
+    computeTimeAnalytics,
+    getMergedCharacterSummaries,
+    mergeSessionIntervals,
+} from '../src/analytics.js';
+import {
+    analyzeCharacterChats,
+    scanAllCharacters,
+    scanSingleCharacter,
+} from '../src/scanner.js';
+import {
+    _resetFallbackStoreForTest,
+    clearLedgerData,
+    exportLedgerData,
+    getStore,
+    importLedgerData,
+    recordGeneration,
+    recordUserMessage,
+    saveCharacterScanResult,
+} from '../src/storage.js';
+import { parseSTDate, stripJsonlExt, toLocalDateKey } from '../src/utils.js';
+
+function setupMockSTContext(characters = []) {
+    let saveCount = 0;
+    const mockContext = {
+        extensionSettings: {},
+        saveSettingsDebounced: () => {
+            saveCount += 1;
+        },
+        getRequestHeaders: () => ({ 'X-CSRF-Token': 'test-token' }),
+        characters,
+        characterId: 0,
+    };
+    globalThis.SillyTavern = { getContext: () => mockContext };
+    _resetFallbackStoreForTest();
+    return { mockContext, getSaveCount: () => saveCount };
+}
+
+test('1. SillyTavern date parser handles timestamps, ISO, no-space am/pm, ST @-format, and invalid dates', () => {
+    // Unix ms
+    const tsMs = Date.UTC(2026, 11, 20, 14, 30, 0);
+    assert.equal(parseSTDate(tsMs), tsMs);
+    assert.equal(parseSTDate(String(tsMs)), tsMs);
+
+    // Unix seconds
+    const tsSec = Math.floor(tsMs / 1000);
+    assert.equal(parseSTDate(tsSec), tsSec * 1000);
+
+    // ISO 8601
+    assert.equal(parseSTDate('2026-12-20T14:30:00.000Z'), tsMs);
+
+    // SillyTavern localized format without space before am/pm
+    const pmTs = parseSTDate('December 20, 2026 2:30pm');
+    assert.ok(pmTs !== null, 'Should parse "December 20, 2026 2:30pm"');
+    const pmDate = new Date(pmTs);
+    assert.equal(pmDate.getFullYear(), 2026);
+    assert.equal(pmDate.getMonth(), 11);
+    assert.equal(pmDate.getDate(), 20);
+    assert.equal(pmDate.getHours(), 14);
+    assert.equal(pmDate.getMinutes(), 30);
+
+    const amTs = parseSTDate('January 1, 2026 12:05am');
+    assert.ok(amTs !== null, 'Should parse midnight 12:05am');
+    assert.equal(new Date(amTs).getHours(), 0);
+    assert.equal(new Date(amTs).getMinutes(), 5);
+
+    // SillyTavern @ format
+    const atTs = parseSTDate('2026-12-20 @14h 30m 05s 123ms');
+    assert.ok(atTs !== null);
+    assert.equal(new Date(atTs).getHours(), 14);
+    assert.equal(new Date(atTs).getSeconds(), 5);
+
+    // Invalid / empty dates return null
+    assert.equal(parseSTDate(''), null);
+    assert.equal(parseSTDate(null), null);
+    assert.equal(parseSTDate(undefined), null);
+    assert.equal(parseSTDate('not-a-date'), null);
+    assert.equal(parseSTDate(0), null);
+
+    // .jsonl stripper
+    assert.equal(stripJsonlExt('Alice - 2026-12-20.jsonl'), 'Alice - 2026-12-20');
+    assert.equal(stripJsonlExt('Alice - 2026-12-20.JSONL'), 'Alice - 2026-12-20');
+    assert.equal(stripJsonlExt('Alice - 2026-12-20'), 'Alice - 2026-12-20');
+});
+
+test('2. Cross-file branch deduplication, swipe dedup, undated routing, and compressed Trie', () => {
+    const baseMs = new Date(2026, 11, 20, 10, 0, 0).getTime();
+
+    const makeHeader = () => ({
+        user_name: 'User',
+        character_name: 'Alice',
+        chat_metadata: { integrity: 'abc' },
+    });
+
+    const greeting = {
+        is_user: false,
+        send_date: 'December 20, 2026 10:00am',
+        mes: 'Hello traveler, welcome to the tavern!',
+        swipes: ['Hello traveler, welcome to the tavern!', 'Alternate preset greeting'],
+    };
+
+    const systemMsg = {
+        is_user: false,
+        is_system: true,
+        send_date: 'December 20, 2026 10:01am',
+        mes: '[System note]',
+    };
+
+    // Build 20 main floors (F1..F20): odd = user, even = AI
+    const mainFloors = [];
+    for (let f = 1; f <= 20; f++) {
+        const isUser = f % 2 === 1;
+        const ts = baseMs + f * 60_000;
+        const msg = {
+            is_user: isUser,
+            send_date: f === 19 ? 'invalid-date' : ts, // F19 intentionally undated
+            mes: `${isUser ? 'User' : 'AI'} main floor ${f}`,
+        };
+        // F6 (AI) has 2 extra swipes shared across all 3 files
+        if (f === 6) {
+            msg.swipes = [
+                'AI main floor 6',
+                'AI main floor 6 swipe alt 1',
+                'AI main floor 6 swipe alt 2',
+            ];
+            msg.swipe_info = [
+                { send_date: ts },
+                { send_date: ts + 10_000 },
+                { send_date: ts + 20_000 },
+            ];
+        }
+        mainFloors.push(msg);
+    }
+
+    // Branch A forks after F10 (shares F1..F10, adds 1 new swipe on F10, plus 4 new floors F11..F14)
+    const branchAFloors = mainFloors.slice(0, 10).map((m) => structuredClone(m));
+    branchAFloors[9].swipes = ['AI main floor 10', 'Branch A unique swipe on F10'];
+    branchAFloors[9].swipe_info = [
+        { send_date: baseMs + 10 * 60_000 },
+        { send_date: baseMs + 10 * 60_000 + 15_000 },
+    ];
+    for (let f = 11; f <= 14; f++) {
+        const isUser = f % 2 === 1;
+        branchAFloors.push({
+            is_user: isUser,
+            send_date: baseMs + (100 + f) * 60_000,
+            mes: `Branch A floor ${f}`,
+        });
+    }
+
+    // Branch B forks after F15 (shares F1..F15, plus 3 new floors F16..F18 with 1 swipe on F16)
+    const branchBFloors = mainFloors.slice(0, 15).map((m) => structuredClone(m));
+    for (let f = 16; f <= 18; f++) {
+        const isUser = f % 2 === 1;
+        const ts = baseMs + (200 + f) * 60_000;
+        const msg = {
+            is_user: isUser,
+            send_date: ts,
+            mes: `Branch B floor ${f}`,
+        };
+        if (f === 16) {
+            msg.swipes = ['Branch B floor 16', 'Branch B unique swipe on F16'];
+            msg.swipe_info = [{ send_date: ts }, { send_date: ts + 5_000 }];
+        }
+        branchBFloors.push(msg);
+    }
+
+    const result = analyzeCharacterChats([
+        { fileName: 'main.jsonl', messages: [makeHeader(), greeting, systemMsg, ...mainFloors] },
+        { fileName: 'branch_a.jsonl', messages: [makeHeader(), greeting, ...branchAFloors] },
+        { fileName: 'branch_b.jsonl', messages: [makeHeader(), greeting, ...branchBFloors] },
+    ]);
+
+    // Total raw non-greeting floors = 20 + 14 + 18 = 52
+    assert.equal(result.totalRawFloors, 52);
+    // Deduplicated effective floors = 20 + 4 + 3 = 27 (greeting F0 & system msg excluded)
+    assert.equal(result.effectiveFloors, 27);
+    assert.equal(result.effectiveUserFloors, 13); // 10 (main) + 2 (F11,F13) + 1 (F17)
+    assert.equal(result.effectiveAiFloors, 14); // 10 (main) + 2 (F12,F14) + 2 (F16,F18)
+
+    // Swipes: 2 shared on F6 (counted once!) + 1 on F10 (Branch A) + 1 on F16 (Branch B) = 4
+    // Preset alternate greeting swipe on F0 must NOT be counted
+    assert.equal(result.effectiveSwipes, 4);
+
+    // Undated F19 (user) goes to scannedUndated, not daily buckets
+    assert.equal(result.scannedUndated.userTurns, 1);
+    assert.equal(result.scannedUndated.normal, 0);
+
+    // Compressed Branch Trie checks
+    const tree = result.branchTree;
+    assert.equal(tree.stats.chatCount, 3);
+    assert.equal(tree.stats.effectiveFloors, 27);
+    assert.equal(tree.stats.savedFloors, 25);
+    assert.equal(tree.stats.branchPoints, 2); // Fork at F10 and fork at F15
+
+    // Root compressed segment: F0..F10 shared by all 3 files
+    assert.equal(tree.roots.length, 1);
+    const rootSeg = tree.roots[0];
+    assert.equal(rootSeg.startFloor, 0);
+    assert.equal(rootSeg.endFloor, 10);
+    assert.equal(rootSeg.fileCount, 3);
+    assert.equal(rootSeg.children.length, 2);
+
+    // Child 1: F11..F15 shared by main & branch_b
+    const midSeg = rootSeg.children.find((c) => c.fileCount === 2);
+    assert.ok(midSeg);
+    assert.equal(midSeg.startFloor, 11);
+    assert.equal(midSeg.endFloor, 15);
+    assert.equal(midSeg.netDepth, 5);
+    assert.equal(midSeg.children.length, 2);
+
+    // Child 2: F11..F14 leaf for branch_a
+    const branchASeg = rootSeg.children.find((c) => c.fileCount === 1);
+    assert.ok(branchASeg);
+    assert.equal(branchASeg.startFloor, 11);
+    assert.equal(branchASeg.endFloor, 14);
+    assert.equal(branchASeg.netDepth, 4);
+    assert.deepEqual(branchASeg.files, ['branch_a']);
+});
+
+test('3. Dual-track anti-overlap merge, deletion protection, idempotency, and Phase 1 backup compatibility', () => {
+    setupMockSTContext([{ avatar: 'Alice.png', name: 'Alice' }]);
+
+    const todayTs = new Date(2026, 11, 26, 15, 0, 0).getTime();
+    const todayKey = toLocalDateKey(todayTs);
+
+    // Record live events: 5 normal, 2 swipe, 1 regenerate, 1 continue, 5 userTurns
+    for (let i = 0; i < 5; i++) {
+        recordUserMessage('Alice.png', 'Alice', todayTs + i * 60_000);
+        recordGeneration('Alice.png', 'Alice', 'normal', todayTs + i * 60_000 + 5_000);
+    }
+    recordGeneration('Alice.png', 'Alice', 'swipe', todayTs + 30_000);
+    recordGeneration('Alice.png', 'Alice', 'swipe', todayTs + 40_000);
+    recordGeneration('Alice.png', 'Alice', 'regenerate', todayTs + 50_000);
+    recordGeneration('Alice.png', 'Alice', 'continue', todayTs + 60_000);
+
+    // Simulate user deleted 2 turns in ST before scan (scanned only sees 3 normal, 3 userTurns today, plus 4 older turns yesterday)
+    const scanResult = {
+        effectiveFloors: 14,
+        effectiveUserFloors: 7,
+        effectiveAiFloors: 7,
+        effectiveSwipes: 1,
+        totalRawFloors: 14,
+        chatCount: 1,
+        branchCount: 0,
+        scannedAt: todayTs + 120_000,
+        scannedDaily: {
+            [todayKey]: { userTurns: 3, normal: 3, swipe: 1, hours: { '15': 7 } },
+            '2026-12-25': { userTurns: 4, normal: 4, swipe: 0, hours: { '20': 8 } },
+        },
+        scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+        scannedSessions: [{ start: todayTs, end: todayTs + 180_000, turns: 7 }],
+        branchTree: { roots: [], stats: { chatCount: 1, effectiveFloors: 14, totalRawFloors: 14, savedFloors: 0, branchPoints: 0 } },
+        fileManifest: { 'chat1.jsonl': { fileSize: 1000, lastMes: '2026-12-26', scannedAt: todayTs } },
+    };
+
+    // Save scan multiple times to verify idempotency
+    saveCharacterScanResult('Alice.png', 'Alice', scanResult);
+    saveCharacterScanResult('Alice.png', 'Alice', scanResult);
+    saveCharacterScanResult('Alice.png', 'Alice', scanResult);
+
+    const summaries = getMergedCharacterSummaries();
+    assert.equal(summaries.length, 1);
+    const alice = summaries[0];
+
+    // Today keeps live 5 normal & 5 userTurns (deletion protected!), plus yesterday's 4 normal & 4 userTurns = 9
+    assert.equal(alice.normal, 9);
+    assert.equal(alice.userTurns, 9);
+    assert.equal(alice.swipe, 2); // Math.max(live 2, scan 1) = 2
+    assert.equal(alice.regenerate, 1);
+    assert.equal(alice.continue, 1);
+    assert.equal(alice.totalGenerations, 13);
+    assert.equal(alice.effectiveFloors, 14);
+
+    // Verify safe rerollRate when normal === 0
+    const zeroNormalChar = computeMergedCharacterSummary({
+        avatar: 'Zero.png',
+        name: 'Zero',
+        live: { normal: 0, swipe: 3, regenerate: 1, continue: 0, userTurns: 1, lastActiveAt: todayTs },
+        daily: {},
+        scannedDaily: {},
+        scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+        scannedSummary: { lastScannedAt: 0 },
+    });
+    assert.equal(zeroNormalChar.rerollRate, null);
+
+    // Verify Phase 1 JSON backup imports cleanly into Phase 2 store without duplication
+    const phase1Backup = {
+        meta: { app: 'st-ledger', schemaVersion: 1, exportedAt: todayTs },
+        data: {
+            schemaVersion: 1,
+            characters: {
+                'Bob.png': {
+                    avatar: 'Bob.png',
+                    name: 'Bob',
+                    live: { normal: 2, swipe: 1, regenerate: 0, continue: 0, userTurns: 2, lastActiveAt: todayTs },
+                    daily: {
+                        '2026-12-24': { normal: 2, swipe: 1, regenerate: 0, continue: 0, userTurns: 2, scannedTurns: 0, hours: { '11': 5 } },
+                    },
+                    sessions: [[todayTs - 10000, todayTs, 5]],
+                },
+            },
+        },
+    };
+    const importRes = importLedgerData(JSON.stringify(phase1Backup));
+    assert.equal(importRes.addedCharacters, 1);
+    const exported = exportLedgerData();
+    assert.equal(exported.meta.schemaVersion, 2);
+    // Re-importing our own export is idempotent
+    importLedgerData(exported);
+    const aliceAfter = getMergedCharacterSummaries().find((r) => r.avatar === 'Alice.png');
+    assert.equal(aliceAfter.totalGenerations, 13);
+
+    clearLedgerData();
+    assert.equal(Object.keys(getStore().characters).length, 0);
+});
+
+test('4. Incremental manifest skip avoids /api/chats/get until file_size or last_mes changes', async () => {
+    const chars = [{ avatar: 'Alice.png', name: 'Alice' }];
+    setupMockSTContext(chars);
+
+    let listCalls = 0;
+    let getChatCalls = 0;
+    let receivedFileNames = [];
+    let currentFileSize = 1024;
+
+    const mockFetch = async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (url === '/api/characters/chats') {
+            listCalls += 1;
+            // Return object-keyed map (testing non-array compatibility!)
+            return {
+                ok: true,
+                json: async () => ({
+                    '0': {
+                        file_name: 'Alice - 2026-12-20.jsonl',
+                        file_size: currentFileSize,
+                        last_mes: 'December 20, 2026 2:30pm',
+                    },
+                }),
+            };
+        }
+        if (url === '/api/chats/get') {
+            getChatCalls += 1;
+            receivedFileNames.push(body.file_name);
+            return {
+                ok: true,
+                json: async () => [
+                    { user_name: 'User', character_name: 'Alice', chat_metadata: {} },
+                    { is_user: false, mes: 'Greeting', send_date: 'December 20, 2026 2:00pm' },
+                    { is_user: true, mes: 'Hi', send_date: 'December 20, 2026 2:10pm' },
+                    { is_user: false, mes: 'Hello!', send_date: 'December 20, 2026 2:30pm' },
+                ],
+            };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    // 1st scan: fetches chat list + chat content
+    const first = await scanSingleCharacter(chars[0], {
+        force: false,
+        chatDelayMs: 0,
+        fetchImpl: mockFetch,
+    });
+    assert.equal(first.skipped, false);
+    assert.equal(listCalls, 1);
+    assert.equal(getChatCalls, 1);
+    assert.equal(receivedFileNames[0], 'Alice - 2026-12-20', 'Must strip .jsonl suffix');
+
+    // 2nd incremental scan (unchanged manifest): skips /api/chats/get completely
+    const second = await scanAllCharacters({
+        force: false,
+        listDelayMs: 0,
+        chatDelayMs: 0,
+        fetchImpl: mockFetch,
+        characters: chars,
+    });
+    assert.equal(second.skippedCount, 1);
+    assert.equal(second.scannedCount, 0);
+    assert.equal(listCalls, 2);
+    assert.equal(getChatCalls, 1, 'Unchanged manifest must issue 0 /api/chats/get calls');
+
+    // 3rd incremental scan after file_size changes: rescans
+    currentFileSize = 2048;
+    const third = await scanAllCharacters({
+        force: false,
+        listDelayMs: 0,
+        chatDelayMs: 0,
+        fetchImpl: mockFetch,
+        characters: chars,
+    });
+    assert.equal(third.scannedCount, 1);
+    assert.equal(getChatCalls, 2);
+});
+
+test('5. Time analytics: peak day, cross-month/cross-year streaks, 30-min session merge, heatmap & 24h', () => {
+    // Cross-month + cross-year streak
+    const dates = [
+        '2025-11-29',
+        '2025-11-30',
+        '2025-12-01', // 3-day cross-month streak
+        '2025-12-30',
+        '2025-12-31',
+        '2026-01-01',
+        '2026-01-02', // 4-day cross-year streak
+    ];
+    // Test when "now" is 2026-01-03 (yesterday was active -> current streak = 4)
+    const nowYesterdayActive = new Date(2026, 0, 3, 12, 0, 0).getTime();
+    const s1 = computeStreaks(dates, nowYesterdayActive);
+    assert.equal(s1.longestStreak.days, 4);
+    assert.equal(s1.longestStreak.startDate, '2025-12-30');
+    assert.equal(s1.longestStreak.endDate, '2026-01-02');
+    assert.equal(s1.currentStreak.days, 4);
+
+    // Test when "now" is 2026-01-05 (2+ days gap -> current streak = 0)
+    const nowBroken = new Date(2026, 0, 5, 12, 0, 0).getTime();
+    const s2 = computeStreaks(dates, nowBroken);
+    assert.equal(s2.longestStreak.days, 4);
+    assert.equal(s2.currentStreak.days, 0);
+
+    // 30-minute Session interval merging (overlapping + adjacent <= 30m + split > 30m)
+    const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const mergedSessions = mergeSessionIntervals([
+        [t0, t0 + 20 * 60_000, 10], // live 10:00..10:20 (10 turns)
+        { start: t0, end: t0 + 20 * 60_000, turns: 10 }, // identical scanned (must NOT become 20!)
+        { start: t0 + 40 * 60_000, end: t0 + 55 * 60_000, turns: 6 }, // 20m gap (<= 30m) -> merges!
+        { start: t0 + 120 * 60_000, end: t0 + 130 * 60_000, turns: 4 }, // 65m gap (> 30m) -> separate
+    ]);
+    assert.equal(mergedSessions.length, 2);
+    assert.equal(mergedSessions[0].durationMs, 55 * 60_000);
+    assert.equal(mergedSessions[0].turns, 16);
+    assert.equal(mergedSessions[1].turns, 4);
+
+    // Heatmap 26 & 52 weeks + 24h peak
+    const hm26 = buildHeatmapMatrix({ '2026-12-26': { totalTurns: 12, userTurns: 5, aiGenerations: 7 } }, 26, new Date(2026, 11, 26, 12, 0, 0).getTime());
+    assert.equal(hm26.columns.length, 26);
+    assert.equal(hm26.totalActiveDays, 1);
+
+    const hm52 = buildHeatmapMatrix({}, 52, new Date(2026, 11, 26, 12, 0, 0).getTime());
+    assert.equal(hm52.columns.length, 52);
+
+    const hourlyArr = new Array(24).fill(0);
+    hourlyArr[22] = 15;
+    hourlyArr[23] = 5;
+    const hourly = buildHourlyDistribution(hourlyArr);
+    assert.equal(hourly.total, 20);
+    assert.deepEqual(hourly.peakHours, ['22:00']);
+    assert.equal(hourly.buckets[22].pct, 75);
+
+    // End-to-end computeTimeAnalytics on store
+    const mockStore = {
+        characters: {
+            'Alice.png': {
+                avatar: 'Alice.png',
+                name: 'Alice',
+                live: { normal: 0, swipe: 0, regenerate: 0, continue: 0, userTurns: 0, lastActiveAt: 0 },
+                daily: { '2026-12-26': { userTurns: 5, normal: 5, swipe: 2, regenerate: 0, continue: 0, hours: { '22': 12 } } },
+                scannedDaily: { '2026-12-25': { userTurns: 10, normal: 10, swipe: 5, hours: { '21': 25 } } },
+                scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+                sessions: [[t0, t0 + 30 * 60_000, 12]],
+                scannedSessions: [],
+            },
+        },
+    };
+    const analytics = computeTimeAnalytics('all', {
+        weeks: 26,
+        nowMs: new Date(2026, 11, 26, 23, 0, 0).getTime(),
+        store: mockStore,
+    });
+    assert.equal(analytics.peakDay.dateKey, '2026-12-25');
+    assert.equal(analytics.peakDay.totalTurns, 25);
+    assert.equal(analytics.currentStreak.days, 2);
+});
+
+test('6. Static checks: manifest.json and strict .st-ledger- CSS class isolation', () => {
+    const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+    assert.equal(manifest.display_name, 'Ledger');
+    assert.equal(manifest.js, 'index.js');
+    assert.equal(manifest.css, 'style.css');
+
+    const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    // Strip comments and numeric decimals (like 0.5px or 2.5px) before extracting class selectors
+    const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const classMatches = cssWithoutComments.match(/\.[a-zA-Z_-][a-zA-Z0-9_-]*/g) || [];
+    const nonPrefixed = classMatches.filter((c) => !c.startsWith('.st-ledger-'));
+    assert.deepEqual(nonPrefixed, [], `Found non-prefixed CSS classes: ${nonPrefixed.join(', ')}`);
+});

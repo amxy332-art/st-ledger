@@ -1,6 +1,7 @@
 /**
  * Persistence & aggregation store for st-ledger.
  * Stores lightweight aggregated statistics inside extension_settings['st_ledger'].
+ * Backward compatible with Phase 1 data and Phase 1 JSON backups.
  */
 
 import {
@@ -24,6 +25,15 @@ const changeListeners = new Set();
 let fallbackStore = null;
 
 /**
+ * Default extension settings.
+ */
+export function createDefaultSettings() {
+    return {
+        autoScanOnStartup: true,
+    };
+}
+
+/**
  * Create a fresh empty ledger store object.
  */
 export function createEmptyStore() {
@@ -32,12 +42,31 @@ export function createEmptyStore() {
         instanceId: generateId(),
         createdAt: Date.now(),
         updatedAt: Date.now(),
+        lastFullSyncAt: 0,
+        settings: createDefaultSettings(),
         characters: {},
     };
 }
 
 /**
+ * Create a fresh scanned summary object.
+ */
+export function createEmptyScannedSummary() {
+    return {
+        effectiveFloors: 0,
+        effectiveUserFloors: 0,
+        effectiveAiFloors: 0,
+        effectiveSwipes: 0,
+        totalRawFloors: 0,
+        chatCount: 0,
+        branchCount: 0,
+        lastScannedAt: 0,
+    };
+}
+
+/**
  * Create a fresh character entry keyed by character.avatar.
+ * Preserves Phase 1 fields (live, daily, sessions, scanned) and adds Phase 2 parallel fields.
  * @param {string} avatar
  * @param {string} [name]
  */
@@ -45,6 +74,7 @@ export function createCharacterEntry(avatar, name = '') {
     return {
         avatar: String(avatar),
         name: String(name || avatar),
+        // Phase 1 real-time fields (kept intact for backward compatibility)
         live: {
             normal: 0,
             swipe: 0,
@@ -53,6 +83,9 @@ export function createCharacterEntry(avatar, name = '') {
             userTurns: 0,
             lastActiveAt: 0,
         },
+        daily: {},
+        sessions: [],
+        // Legacy Phase 1 scanned snapshot (kept synced with scannedSummary)
         scanned: {
             effectiveFloors: 0,
             effectiveUserFloors: 0,
@@ -62,13 +95,22 @@ export function createCharacterEntry(avatar, name = '') {
             lastScannedAt: 0,
             branchTree: null,
         },
-        daily: {},
-        sessions: [],
+        // Phase 2 parallel history scan fields
+        scannedSummary: createEmptyScannedSummary(),
+        scannedDaily: {},
+        scannedUndated: {
+            userTurns: 0,
+            normal: 0,
+            swipe: 0,
+        },
+        scannedSessions: [],
+        branchTree: null,
+        fileManifest: {},
     };
 }
 
 /**
- * Create a fresh daily bucket for YYYY-MM-DD.
+ * Create a fresh live daily bucket for YYYY-MM-DD.
  */
 export function createDailyBucket() {
     return {
@@ -83,17 +125,100 @@ export function createDailyBucket() {
 }
 
 /**
- * Normalize/sanitize an existing store in place to ensure schema invariants.
+ * Normalize an hours map { "0": count, ... }.
+ * @param {any} rawHours
+ */
+function normalizeHoursMap(rawHours) {
+    const clean = {};
+    if (rawHours && typeof rawHours === 'object' && !Array.isArray(rawHours)) {
+        for (const [h, count] of Object.entries(rawHours)) {
+            const hNum = Number(h);
+            const c = toNonNegInt(count);
+            if (Number.isInteger(hNum) && hNum >= 0 && hNum <= 23 && c > 0) {
+                clean[String(hNum)] = c;
+            }
+        }
+    }
+    return clean;
+}
+
+/**
+ * Normalize session entries. Supports both [start, end, turns] tuples and { start, end, turns } objects.
+ * Returns normalized tuples for live sessions, or objects for scannedSessions.
+ * @param {any[]} rawSessions
+ * @param {'tuple'|'object'} format
+ */
+function normalizeSessions(rawSessions, format = 'tuple') {
+    if (!Array.isArray(rawSessions)) return [];
+    const valid = [];
+    for (const item of rawSessions) {
+        let startMs = 0;
+        let endMs = 0;
+        let turns = 0;
+        if (Array.isArray(item) && item.length >= 3) {
+            startMs = toNonNegInt(item[0]);
+            endMs = Math.max(startMs, toNonNegInt(item[1]));
+            turns = Math.max(1, toNonNegInt(item[2]));
+        } else if (item && typeof item === 'object') {
+            startMs = toNonNegInt(item.start);
+            endMs = Math.max(startMs, toNonNegInt(item.end));
+            turns = Math.max(1, toNonNegInt(item.turns));
+        }
+        if (startMs > 0) {
+            valid.push([startMs, endMs, turns]);
+        }
+    }
+    valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const sliced = valid.slice(-MAX_STORED_SESSIONS_PER_CHAR);
+    if (format === 'object') {
+        return sliced.map(([start, end, turns]) => ({ start, end, turns }));
+    }
+    return sliced;
+}
+
+/**
+ * Normalize fileManifest map { [fileName]: { fileSize, lastMes, scannedAt } }.
+ * @param {any} rawManifest
+ */
+function normalizeFileManifest(rawManifest) {
+    const clean = {};
+    if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
+        return clean;
+    }
+    for (const [fileName, meta] of Object.entries(rawManifest)) {
+        if (!fileName || !meta || typeof meta !== 'object') continue;
+        clean[String(fileName)] = {
+            fileSize: toNonNegInt(meta.fileSize),
+            lastMes: meta.lastMes !== undefined && meta.lastMes !== null ? String(meta.lastMes) : '',
+            scannedAt: toNonNegInt(meta.scannedAt),
+        };
+    }
+    return clean;
+}
+
+/**
+ * Normalize/sanitize an existing store in place to ensure Phase 1 -> Phase 2 schema invariants.
  * @param {any} raw
  */
 function normalizeStore(raw) {
     const store = raw && typeof raw === 'object' ? raw : createEmptyStore();
-    if (!store.schemaVersion) store.schemaVersion = SCHEMA_VERSION;
+    store.schemaVersion = SCHEMA_VERSION;
     if (!store.instanceId || typeof store.instanceId !== 'string') {
         store.instanceId = generateId();
     }
     if (!Number.isFinite(store.createdAt)) store.createdAt = Date.now();
     if (!Number.isFinite(store.updatedAt)) store.updatedAt = Date.now();
+    store.lastFullSyncAt = toNonNegInt(store.lastFullSyncAt);
+
+    const defaults = createDefaultSettings();
+    const rawSettings = store.settings && typeof store.settings === 'object' ? store.settings : {};
+    store.settings = {
+        autoScanOnStartup:
+            typeof rawSettings.autoScanOnStartup === 'boolean'
+                ? rawSettings.autoScanOnStartup
+                : defaults.autoScanOnStartup,
+    };
+
     if (!store.characters || typeof store.characters !== 'object' || Array.isArray(store.characters)) {
         store.characters = {};
     }
@@ -110,12 +235,14 @@ function normalizeStore(raw) {
 }
 
 /**
- * Normalize a single character entry.
+ * Normalize a single character entry (seamlessly upgrading Phase 1 entries).
  * @param {string} avatar
  * @param {any} entry
  */
 function normalizeCharacterEntry(avatar, entry) {
     const base = createCharacterEntry(avatar, entry?.name || avatar);
+
+    // 1. Live stats
     const live = entry?.live && typeof entry.live === 'object' ? entry.live : {};
     base.live = {
         normal: toNonNegInt(live.normal),
@@ -126,31 +253,11 @@ function normalizeCharacterEntry(avatar, entry) {
         lastActiveAt: toNonNegInt(live.lastActiveAt),
     };
 
-    const scanned = entry?.scanned && typeof entry.scanned === 'object' ? entry.scanned : {};
-    base.scanned = {
-        effectiveFloors: toNonNegInt(scanned.effectiveFloors),
-        effectiveUserFloors: toNonNegInt(scanned.effectiveUserFloors),
-        effectiveAiFloors: toNonNegInt(scanned.effectiveAiFloors),
-        effectiveSwipes: toNonNegInt(scanned.effectiveSwipes),
-        chatCount: toNonNegInt(scanned.chatCount),
-        lastScannedAt: toNonNegInt(scanned.lastScannedAt),
-        branchTree: scanned.branchTree && typeof scanned.branchTree === 'object' ? scanned.branchTree : null,
-    };
-
+    // 2. Live daily buckets
     if (entry?.daily && typeof entry.daily === 'object' && !Array.isArray(entry.daily)) {
         for (const [dateKey, bucket] of Object.entries(entry.daily)) {
             if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !bucket || typeof bucket !== 'object') {
                 continue;
-            }
-            const cleanHours = {};
-            if (bucket.hours && typeof bucket.hours === 'object') {
-                for (const [h, count] of Object.entries(bucket.hours)) {
-                    const hNum = Number(h);
-                    const c = toNonNegInt(count);
-                    if (Number.isInteger(hNum) && hNum >= 0 && hNum <= 23 && c > 0) {
-                        cleanHours[String(hNum)] = c;
-                    }
-                }
             }
             base.daily[dateKey] = {
                 normal: toNonNegInt(bucket.normal),
@@ -159,36 +266,84 @@ function normalizeCharacterEntry(avatar, entry) {
                 continue: toNonNegInt(bucket.continue),
                 userTurns: toNonNegInt(bucket.userTurns),
                 scannedTurns: toNonNegInt(bucket.scannedTurns),
-                hours: cleanHours,
+                hours: normalizeHoursMap(bucket.hours),
             };
         }
     }
 
+    // 3. Live sessions
     if (Array.isArray(entry?.sessions)) {
-        base.sessions = normalizeSessions(entry.sessions);
+        base.sessions = normalizeSessions(entry.sessions, 'tuple');
     }
 
-    return base;
-}
+    // 4. Phase 2 scannedSummary (fallback to Phase 1 scanned if upgrading)
+    const legacyScanned = entry?.scanned && typeof entry.scanned === 'object' ? entry.scanned : {};
+    const rawSummary =
+        entry?.scannedSummary && typeof entry.scannedSummary === 'object'
+            ? entry.scannedSummary
+            : legacyScanned;
 
-/**
- * Validate and sort session tuples [startMs, endMs, turns].
- * @param {any[]} rawSessions
- * @returns {Array<[number, number, number]>}
- */
-function normalizeSessions(rawSessions) {
-    const valid = [];
-    for (const item of rawSessions) {
-        if (!Array.isArray(item) || item.length < 3) continue;
-        const startMs = toNonNegInt(item[0]);
-        const endMs = Math.max(startMs, toNonNegInt(item[1]));
-        const turns = Math.max(1, toNonNegInt(item[2]));
-        if (startMs > 0) {
-            valid.push([startMs, endMs, turns]);
+    base.scannedSummary = {
+        effectiveFloors: toNonNegInt(rawSummary.effectiveFloors),
+        effectiveUserFloors: toNonNegInt(rawSummary.effectiveUserFloors),
+        effectiveAiFloors: toNonNegInt(rawSummary.effectiveAiFloors),
+        effectiveSwipes: toNonNegInt(rawSummary.effectiveSwipes),
+        totalRawFloors: toNonNegInt(rawSummary.totalRawFloors),
+        chatCount: toNonNegInt(rawSummary.chatCount),
+        branchCount: toNonNegInt(rawSummary.branchCount),
+        lastScannedAt: toNonNegInt(rawSummary.lastScannedAt),
+    };
+
+    // 5. Phase 2 scannedDaily
+    if (entry?.scannedDaily && typeof entry.scannedDaily === 'object' && !Array.isArray(entry.scannedDaily)) {
+        for (const [dateKey, bucket] of Object.entries(entry.scannedDaily)) {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !bucket || typeof bucket !== 'object') {
+                continue;
+            }
+            base.scannedDaily[dateKey] = {
+                userTurns: toNonNegInt(bucket.userTurns),
+                normal: toNonNegInt(bucket.normal),
+                swipe: toNonNegInt(bucket.swipe),
+                hours: normalizeHoursMap(bucket.hours),
+            };
         }
     }
-    valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    return valid.slice(-MAX_STORED_SESSIONS_PER_CHAR);
+
+    // 6. Phase 2 scannedUndated
+    const rawUndated = entry?.scannedUndated && typeof entry.scannedUndated === 'object' ? entry.scannedUndated : {};
+    base.scannedUndated = {
+        userTurns: toNonNegInt(rawUndated.userTurns),
+        normal: toNonNegInt(rawUndated.normal),
+        swipe: toNonNegInt(rawUndated.swipe),
+    };
+
+    // 7. Phase 2 scannedSessions
+    if (Array.isArray(entry?.scannedSessions)) {
+        base.scannedSessions = normalizeSessions(entry.scannedSessions, 'object');
+    }
+
+    // 8. Phase 2 branchTree & fileManifest
+    const rawTree =
+        entry?.branchTree && typeof entry.branchTree === 'object'
+            ? entry.branchTree
+            : legacyScanned.branchTree && typeof legacyScanned.branchTree === 'object'
+              ? legacyScanned.branchTree
+              : null;
+    base.branchTree = rawTree;
+    base.fileManifest = normalizeFileManifest(entry?.fileManifest);
+
+    // Keep legacy scanned synced
+    base.scanned = {
+        effectiveFloors: base.scannedSummary.effectiveFloors,
+        effectiveUserFloors: base.scannedSummary.effectiveUserFloors,
+        effectiveAiFloors: base.scannedSummary.effectiveAiFloors,
+        effectiveSwipes: base.scannedSummary.effectiveSwipes,
+        chatCount: base.scannedSummary.chatCount,
+        lastScannedAt: base.scannedSummary.lastScannedAt,
+        branchTree: base.branchTree,
+    };
+
+    return base;
 }
 
 /**
@@ -207,8 +362,30 @@ export function getStore() {
 
     if (!fallbackStore) {
         fallbackStore = createEmptyStore();
+    } else {
+        fallbackStore = normalizeStore(fallbackStore);
     }
     return fallbackStore;
+}
+
+/**
+ * Retrieve extension settings.
+ */
+export function getSettings() {
+    return getStore().settings;
+}
+
+/**
+ * Update extension settings and persist.
+ * @param {Partial<{ autoScanOnStartup: boolean }>} partial
+ */
+export function updateSettings(partial) {
+    const store = getStore();
+    if (typeof partial?.autoScanOnStartup === 'boolean') {
+        store.settings.autoScanOnStartup = partial.autoScanOnStartup;
+    }
+    saveStore();
+    return store.settings;
 }
 
 /**
@@ -251,7 +428,7 @@ function notifyListeners() {
  * @param {string} avatar
  * @param {string} [name]
  */
-function ensureCharacter(avatar, name) {
+export function ensureCharacter(avatar, name) {
     const store = getStore();
     const key = String(avatar);
     if (!store.characters[key]) {
@@ -263,7 +440,7 @@ function ensureCharacter(avatar, name) {
 }
 
 /**
- * Ensure a daily bucket exists for the given character and date key.
+ * Ensure a live daily bucket exists for the given character and date key.
  * @param {object} charEntry
  * @param {string} dateKey
  */
@@ -275,7 +452,7 @@ function ensureDailyBucket(charEntry, dateKey) {
 }
 
 /**
- * Incrementally update the character's continuous session list (<= 30 min gap).
+ * Incrementally update the character's continuous live session list (<= 30 min gap).
  * @param {object} charEntry
  * @param {number} ts
  */
@@ -343,6 +520,68 @@ export function recordUserMessage(avatar, name, ts = Date.now()) {
 }
 
 /**
+ * Persist aggregated history scan results for a character into Phase 2 parallel fields.
+ * Never mutates Phase 1 live/daily/sessions data.
+ * @param {string} avatar
+ * @param {string} name
+ * @param {object} scanResult
+ */
+export function saveCharacterScanResult(avatar, name, scanResult) {
+    if (!avatar || !scanResult) return;
+
+    const charEntry = ensureCharacter(avatar, name);
+    const now = scanResult.scannedAt || Date.now();
+
+    charEntry.scannedSummary = {
+        effectiveFloors: toNonNegInt(scanResult.effectiveFloors),
+        effectiveUserFloors: toNonNegInt(scanResult.effectiveUserFloors),
+        effectiveAiFloors: toNonNegInt(scanResult.effectiveAiFloors),
+        effectiveSwipes: toNonNegInt(scanResult.effectiveSwipes),
+        totalRawFloors: toNonNegInt(scanResult.totalRawFloors),
+        chatCount: toNonNegInt(scanResult.chatCount),
+        branchCount: toNonNegInt(scanResult.branchCount),
+        lastScannedAt: now,
+    };
+
+    charEntry.scannedDaily = scanResult.scannedDaily || {};
+    charEntry.scannedUndated = {
+        userTurns: toNonNegInt(scanResult.scannedUndated?.userTurns),
+        normal: toNonNegInt(scanResult.scannedUndated?.normal),
+        swipe: toNonNegInt(scanResult.scannedUndated?.swipe),
+    };
+    charEntry.scannedSessions = normalizeSessions(scanResult.scannedSessions || [], 'object');
+    charEntry.branchTree = scanResult.branchTree || null;
+    charEntry.fileManifest = normalizeFileManifest(scanResult.fileManifest || {});
+
+    // Keep legacy scanned field synced
+    charEntry.scanned = {
+        effectiveFloors: charEntry.scannedSummary.effectiveFloors,
+        effectiveUserFloors: charEntry.scannedSummary.effectiveUserFloors,
+        effectiveAiFloors: charEntry.scannedSummary.effectiveAiFloors,
+        effectiveSwipes: charEntry.scannedSummary.effectiveSwipes,
+        chatCount: charEntry.scannedSummary.chatCount,
+        lastScannedAt: now,
+        branchTree: charEntry.branchTree,
+    };
+
+    if (scanResult.lastActiveAt && scanResult.lastActiveAt > charEntry.live.lastActiveAt) {
+        // Keep live.lastActiveAt untouched; UI/analytics computes max(live.lastActiveAt, scanned lastActive)
+    }
+
+    saveStore();
+}
+
+/**
+ * Mark global full/incremental sync completion timestamp.
+ * @param {number} [ts=Date.now()]
+ */
+export function markFullSyncCompleted(ts = Date.now()) {
+    const store = getStore();
+    store.lastFullSyncAt = ts;
+    saveStore();
+}
+
+/**
  * Export the current ledger store as a JSON-serializable backup payload.
  */
 export function exportLedgerData() {
@@ -359,15 +598,12 @@ export function exportLedgerData() {
 }
 
 /**
- * Merge two sorted session arrays without double-counting overlapping intervals.
- * - Overlapping intervals (b.start <= a.end): take max(end) and max(turns) (idempotent).
- * - Adjacent intervals within SESSION_GAP_MS (b.start > a.end && b.start - a.end <= SESSION_GAP_MS):
- *   merge into a single continuous session summing turns.
+ * Merge two sorted live session tuple arrays without double-counting overlapping intervals.
  * @param {Array<[number, number, number]>} localSessions
  * @param {Array<[number, number, number]>} incomingSessions
  */
-function mergeSessions(localSessions, incomingSessions) {
-    const combined = normalizeSessions([...localSessions, ...incomingSessions]);
+function mergeLiveSessions(localSessions, incomingSessions) {
+    const combined = normalizeSessions([...localSessions, ...incomingSessions], 'tuple');
     if (combined.length <= 1) return combined;
 
     const merged = [combined[0].slice()];
@@ -376,11 +612,9 @@ function mergeSessions(localSessions, incomingSessions) {
         const prev = merged[merged.length - 1];
 
         if (start <= prev[1]) {
-            // Overlapping or duplicate interval -> idempotent merge
             prev[1] = Math.max(prev[1], end);
             prev[2] = Math.max(prev[2], turns);
         } else if (start - prev[1] <= SESSION_GAP_MS) {
-            // Disjoint but within continuous session threshold
             prev[1] = end;
             prev[2] += turns;
         } else {
@@ -392,7 +626,7 @@ function mergeSessions(localSessions, incomingSessions) {
 }
 
 /**
- * Recompute sum of daily buckets for a character to keep live counters consistent.
+ * Recompute sum of live daily buckets for a character to keep live counters consistent.
  * @param {object} daily
  */
 function sumDailyBuckets(daily) {
@@ -415,6 +649,7 @@ function sumDailyBuckets(daily) {
 
 /**
  * Import and deduplicated-merge a JSON backup string or object into the current store.
+ * Backward compatible with Phase 1 and Phase 2 backups.
  * Re-importing the exact same backup is idempotent (no duplicate inflation).
  * @param {string|object} input
  * @returns {{ addedCharacters: number, mergedCharacters: number, mergedDays: number }}
@@ -428,7 +663,6 @@ export function importLedgerData(input) {
         throw new Error('无效的 JSON 数据格式');
     }
 
-    // Support both { meta, data } export wrapper and bare store object
     const rawData = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
     if (!rawData.characters || typeof rawData.characters !== 'object' || Array.isArray(rawData.characters)) {
         throw new Error('JSON 缺少有效的 characters 字段');
@@ -441,31 +675,41 @@ export function importLedgerData(input) {
     let mergedCharacters = 0;
     let mergedDays = 0;
 
+    if (incomingStore.lastFullSyncAt > store.lastFullSyncAt) {
+        store.lastFullSyncAt = incomingStore.lastFullSyncAt;
+    }
+
     for (const [avatar, incoming] of Object.entries(incomingStore.characters)) {
         const existing = store.characters[avatar];
         if (!existing) {
             store.characters[avatar] = incoming;
             addedCharacters += 1;
-            mergedDays += Object.keys(incoming.daily).length;
+            const daySet = new Set([
+                ...Object.keys(incoming.daily),
+                ...Object.keys(incoming.scannedDaily),
+            ]);
+            mergedDays += daySet.size;
             continue;
         }
 
         mergedCharacters += 1;
 
         // Keep newer display name
-        if (incoming.name && incoming.live.lastActiveAt >= existing.live.lastActiveAt) {
+        const incomingLatest = Math.max(incoming.live.lastActiveAt, incoming.scannedSummary.lastScannedAt);
+        const existingLatest = Math.max(existing.live.lastActiveAt, existing.scannedSummary.lastScannedAt);
+        if (incoming.name && incomingLatest >= existingLatest) {
             existing.name = incoming.name;
         }
 
-        // Deduplicated daily bucket merge (Math.max per metric & hour ensures idempotency)
+        // 1. Deduplicated live daily bucket merge (Math.max ensures idempotency)
+        const touchedDays = new Set();
         for (const [dateKey, inBucket] of Object.entries(incoming.daily)) {
+            touchedDays.add(dateKey);
             const locBucket = existing.daily[dateKey];
             if (!locBucket) {
                 existing.daily[dateKey] = inBucket;
-                mergedDays += 1;
                 continue;
             }
-            mergedDays += 1;
             locBucket.normal = Math.max(locBucket.normal, inBucket.normal);
             locBucket.swipe = Math.max(locBucket.swipe, inBucket.swipe);
             locBucket.regenerate = Math.max(locBucket.regenerate, inBucket.regenerate);
@@ -478,10 +722,10 @@ export function importLedgerData(input) {
             }
         }
 
-        // Merge sessions idempotently
-        existing.sessions = mergeSessions(existing.sessions, incoming.sessions);
+        // 2. Merge live sessions idempotently
+        existing.sessions = mergeLiveSessions(existing.sessions, incoming.sessions);
 
-        // Reconcile live counters against both existing, incoming, and merged daily sums
+        // 3. Reconcile live counters
         const dailySums = sumDailyBuckets(existing.daily);
         existing.live.normal = Math.max(existing.live.normal, incoming.live.normal, dailySums.normal);
         existing.live.swipe = Math.max(existing.live.swipe, incoming.live.swipe, dailySums.swipe);
@@ -490,15 +734,26 @@ export function importLedgerData(input) {
         existing.live.userTurns = Math.max(existing.live.userTurns, incoming.live.userTurns, dailySums.userTurns);
         existing.live.lastActiveAt = Math.max(existing.live.lastActiveAt, incoming.live.lastActiveAt);
 
-        // Merge scanned snapshot (keep fresher scan)
-        if (incoming.scanned.lastScannedAt > existing.scanned.lastScannedAt) {
-            existing.scanned = incoming.scanned;
-        } else if (
-            incoming.scanned.lastScannedAt === existing.scanned.lastScannedAt &&
-            incoming.scanned.effectiveFloors > existing.scanned.effectiveFloors
-        ) {
+        // 4. Merge Phase 2 scan snapshot (adopt fresher full scan snapshot, or higher effectiveFloors on tie)
+        const takeIncomingScan =
+            incoming.scannedSummary.lastScannedAt > existing.scannedSummary.lastScannedAt ||
+            (incoming.scannedSummary.lastScannedAt === existing.scannedSummary.lastScannedAt &&
+                incoming.scannedSummary.effectiveFloors > existing.scannedSummary.effectiveFloors);
+
+        if (takeIncomingScan) {
+            existing.scannedSummary = incoming.scannedSummary;
+            existing.scannedDaily = incoming.scannedDaily;
+            existing.scannedUndated = incoming.scannedUndated;
+            existing.scannedSessions = incoming.scannedSessions;
+            existing.branchTree = incoming.branchTree;
+            existing.fileManifest = incoming.fileManifest;
             existing.scanned = incoming.scanned;
         }
+
+        for (const dateKey of Object.keys(incoming.scannedDaily)) {
+            touchedDays.add(dateKey);
+        }
+        mergedDays += touchedDays.size;
     }
 
     saveStore();
@@ -506,103 +761,13 @@ export function importLedgerData(input) {
 }
 
 /**
- * Clear all recorded ledger data.
+ * Clear all recorded ledger data (preserves user settings).
  */
 export function clearLedgerData() {
     const store = getStore();
     store.characters = {};
+    store.lastFullSyncAt = 0;
     saveStore();
-}
-
-/**
- * Compute character overview rows for UI display.
- * @returns {Array<object>}
- */
-export function getCharacterSummaries() {
-    const store = getStore();
-    const rows = [];
-
-    for (const entry of Object.values(store.characters)) {
-        const normal = entry.live.normal;
-        const swipe = entry.live.swipe;
-        const regenerate = entry.live.regenerate;
-        const cont = entry.live.continue;
-        const totalGenerations = normal + swipe + regenerate + cont;
-        const userTurns = entry.live.userTurns;
-        const rerolls = swipe + regenerate;
-        const rerollRate = normal > 0 ? rerolls / normal : null;
-        const hasScan = entry.scanned.lastScannedAt > 0;
-
-        rows.push({
-            avatar: entry.avatar,
-            name: entry.name || entry.avatar,
-            totalGenerations,
-            userTurns,
-            normal,
-            swipe,
-            regenerate,
-            continue: cont,
-            effectiveFloors: hasScan ? entry.scanned.effectiveFloors : null,
-            rerollRate,
-            activeDays: Object.keys(entry.daily).length,
-            lastActiveAt: entry.live.lastActiveAt,
-        });
-    }
-
-    // Sort by total generations desc, then userTurns desc, then lastActiveAt desc
-    rows.sort(
-        (a, b) =>
-            b.totalGenerations - a.totalGenerations ||
-            b.userTurns - a.userTurns ||
-            b.lastActiveAt - a.lastActiveAt,
-    );
-
-    return rows;
-}
-
-/**
- * Compute aggregate totals across all characters.
- */
-export function getGlobalSummary() {
-    const rows = getCharacterSummaries();
-    const totals = {
-        characterCount: rows.length,
-        totalGenerations: 0,
-        userTurns: 0,
-        normal: 0,
-        swipe: 0,
-        regenerate: 0,
-        continue: 0,
-        effectiveFloors: 0,
-        hasAnyScan: false,
-        activeDays: 0,
-    };
-
-    const allDays = new Set();
-    const store = getStore();
-
-    for (const row of rows) {
-        totals.totalGenerations += row.totalGenerations;
-        totals.userTurns += row.userTurns;
-        totals.normal += row.normal;
-        totals.swipe += row.swipe;
-        totals.regenerate += row.regenerate;
-        totals.continue += row.continue;
-        if (row.effectiveFloors !== null) {
-            totals.effectiveFloors += row.effectiveFloors;
-            totals.hasAnyScan = true;
-        }
-    }
-
-    for (const entry of Object.values(store.characters)) {
-        for (const dateKey of Object.keys(entry.daily)) {
-            allDays.add(dateKey);
-        }
-    }
-    totals.activeDays = allDays.size;
-    totals.rerollRate = totals.normal > 0 ? (totals.swipe + totals.regenerate) / totals.normal : null;
-
-    return totals;
 }
 
 /**

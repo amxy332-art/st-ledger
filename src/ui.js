@@ -1,19 +1,45 @@
 /**
- * UI module for st-ledger.
- * Renders the Extensions Drawer entry and the centered 4-tab statistics modal.
+ * UI module for st-ledger (Phase 2).
+ * Renders the Extensions Drawer entry, global sync badge, and 4-tab statistics modal:
+ * 1. 角色总览 (dual-track merged metrics)
+ * 2. 时间与纪录 (KPIs, 26/52-week heatmap, 24h bar chart)
+ * 3. 分支图谱 (collapsible compressed Trie branch topology)
+ * 4. 数据与扫描 (auto-scan toggle, incremental/force scan with progress, JSON backup/merge)
+ *
  * Zero external dependencies; all CSS classes use the .st-ledger- prefix.
  */
 
 import {
+    computeTimeAnalytics,
+    getMergedCharacterSummaries,
+    getMergedGlobalSummary,
+} from './analytics.js';
+import {
+    cancelScan,
+    getScanState,
+    onScanProgress,
+    resolveCurrentContextCharacter,
+    scanAllCharacters,
+    scanCharacterWithLock,
+} from './scanner.js';
+import {
     clearLedgerData,
     exportLedgerData,
-    getCharacterSummaries,
-    getGlobalSummary,
+    getSettings,
     getStore,
     importLedgerData,
     onStoreChange,
+    updateSettings,
 } from './storage.js';
-import { escapeHtml, formatDateTime, formatNumber, toLocalDateKey } from './utils.js';
+import {
+    escapeHtml,
+    formatDateTime,
+    formatDuration,
+    formatNumber,
+    formatRelativeTime,
+    getSTContext,
+    toLocalDateKey,
+} from './utils.js';
 
 const DRAWER_ID = 'st-ledger-drawer-root';
 const MODAL_ID = 'st-ledger-modal-backdrop';
@@ -22,7 +48,11 @@ const state = {
     isOpen: false,
     activeTab: 'overview', // 'overview' | 'time' | 'branches' | 'data'
     searchQuery: '',
-    sortBy: 'totalGenerations', // 'totalGenerations' | 'userTurns' | 'lastActiveAt' | 'rerollRate'
+    sortBy: 'totalGenerations',
+    timeAvatarFilter: 'all',
+    heatmapWeeks: 26, // 26 | 52
+    branchAvatar: '',
+    collapsedNodes: new Set(),
     statusMessage: null, // { type: 'info' | 'success' | 'error', text: string }
     confirmClearUntil: 0,
     confirmTimer: null,
@@ -32,8 +62,7 @@ let uiListenersBound = false;
 let drawerMounted = false;
 
 /**
- * Mount the Extensions Drawer entry and bind global modal events.
- * Safe to call multiple times (e.g. on DOMContentLoaded and APP_READY).
+ * Mount the Extensions Drawer entry and bind global modal & sync listeners.
  */
 export function initUI() {
     if (!drawerMounted) {
@@ -43,7 +72,16 @@ export function initUI() {
     if (!uiListenersBound) {
         onStoreChange(() => {
             updateDrawerSummary();
+            updateHeaderSyncStatus();
             if (state.isOpen) {
+                renderModalBody();
+            }
+        });
+
+        onScanProgress(() => {
+            updateDrawerSummary();
+            updateHeaderSyncStatus();
+            if (state.isOpen && (state.activeTab === 'data' || state.activeTab === 'branches')) {
                 renderModalBody();
             }
         });
@@ -60,7 +98,7 @@ export function initUI() {
 
 /**
  * Mount the entry block inside SillyTavern's Extensions Drawer.
- * @returns {boolean} true if mounted (or already present)
+ * @returns {boolean}
  */
 function mountDrawerEntry() {
     if (document.getElementById(DRAWER_ID)) return true;
@@ -84,6 +122,7 @@ function mountDrawerEntry() {
             </div>
             <div class="inline-drawer-content st-ledger-drawer-body">
                 <div class="st-ledger-drawer-meta" id="st-ledger-drawer-meta"></div>
+                <div class="st-ledger-drawer-sync" id="st-ledger-drawer-sync"></div>
                 <button type="button" class="menu_button st-ledger-btn st-ledger-btn-primary" id="st-ledger-open-btn">
                     <i class="fa-solid fa-chart-simple"></i>
                     <span>打开统计面板</span>
@@ -94,30 +133,53 @@ function mountDrawerEntry() {
 
     container.appendChild(wrapper);
 
-    const openBtn = wrapper.querySelector('#st-ledger-open-btn');
-    if (openBtn) {
-        openBtn.addEventListener('click', () => openModal());
-    }
+    wrapper.querySelector('#st-ledger-open-btn')?.addEventListener('click', () => openModal());
+    wrapper.querySelector('#st-ledger-drawer-sync')?.addEventListener('click', (e) => {
+        if (e.target.closest('#st-ledger-drawer-stop')) {
+            cancelScan();
+        }
+    });
 
     updateDrawerSummary();
     return true;
 }
 
 /**
- * Refresh the compact summary line inside the Extensions Drawer.
+ * Refresh the compact summary & sync badge inside the Extensions Drawer.
  */
 function updateDrawerSummary() {
     const metaEl = document.getElementById('st-ledger-drawer-meta');
-    if (!metaEl) return;
+    if (metaEl) {
+        const summary = getMergedGlobalSummary();
+        metaEl.innerHTML = `
+            <span>角色 <strong>${formatNumber(summary.characterCount)}</strong></span>
+            <span class="st-ledger-dot">·</span>
+            <span>真实生成 <strong>${formatNumber(summary.totalGenerations)}</strong></span>
+            <span class="st-ledger-dot">·</span>
+            <span>用户轮次 <strong>${formatNumber(summary.userTurns)}</strong></span>
+        `;
+    }
 
-    const summary = getGlobalSummary();
-    metaEl.innerHTML = `
-        <span>角色 <strong>${formatNumber(summary.characterCount)}</strong></span>
-        <span class="st-ledger-dot">·</span>
-        <span>真实生成 <strong>${formatNumber(summary.totalGenerations)}</strong></span>
-        <span class="st-ledger-dot">·</span>
-        <span>用户轮次 <strong>${formatNumber(summary.userTurns)}</strong></span>
-    `;
+    const syncEl = document.getElementById('st-ledger-drawer-sync');
+    if (syncEl) {
+        const scan = getScanState();
+        const store = getStore();
+        if (scan.running) {
+            const label = scan.mode === 'auto' ? '后台同步中' : '扫描中';
+            const namePart = scan.currentCharName ? ` · ${escapeHtml(scan.currentCharName)}` : '';
+            syncEl.innerHTML = `
+                <span class="st-ledger-sync-text">
+                    <span class="st-ledger-sync-spinner"></span>
+                    ${label} ${scan.current}/${scan.total}${namePart}
+                </span>
+                <button type="button" class="st-ledger-mini-btn" id="st-ledger-drawer-stop">停止</button>
+            `;
+        } else if (store.lastFullSyncAt > 0) {
+            syncEl.innerHTML = `<span class="st-ledger-sync-muted">已同步 · ${formatRelativeTime(store.lastFullSyncAt)}</span>`;
+        } else {
+            syncEl.innerHTML = '';
+        }
+    }
 }
 
 /**
@@ -134,6 +196,7 @@ export function openModal(tab) {
     const backdrop = document.getElementById(MODAL_ID);
     if (backdrop) {
         backdrop.classList.add('st-ledger-open');
+        updateHeaderSyncStatus();
         renderModalTabs();
         renderModalBody();
     }
@@ -172,10 +235,7 @@ function ensureModalShell() {
                     <span class="st-ledger-subtitle">对话轮次 · 分支拓扑 · 时间分布</span>
                 </div>
                 <div class="st-ledger-header-actions">
-                    <span class="st-ledger-live-pill" title="正在监听实时生成与发言事件">
-                        <span class="st-ledger-live-dot"></span>
-                        实时计数中
-                    </span>
+                    <div class="st-ledger-sync-badge-wrap" id="st-ledger-header-sync"></div>
                     <button type="button" class="st-ledger-close-btn" id="st-ledger-close-btn" aria-label="关闭面板">×</button>
                 </div>
             </header>
@@ -198,6 +258,11 @@ function ensureModalShell() {
     });
 
     backdrop.querySelector('#st-ledger-close-btn')?.addEventListener('click', () => closeModal());
+    backdrop.querySelector('#st-ledger-header-sync')?.addEventListener('click', (e) => {
+        if (e.target.closest('#st-ledger-header-stop')) {
+            cancelScan();
+        }
+    });
 
     backdrop.querySelector('#st-ledger-tabs')?.addEventListener('click', (e) => {
         const btn = e.target.closest('.st-ledger-tab');
@@ -213,6 +278,42 @@ function ensureModalShell() {
     });
 
     document.body.appendChild(backdrop);
+}
+
+/**
+ * Update the sync status pill in the modal header.
+ */
+function updateHeaderSyncStatus() {
+    const el = document.getElementById('st-ledger-header-sync');
+    if (!el) return;
+
+    const scan = getScanState();
+    const store = getStore();
+
+    if (scan.running) {
+        const label = scan.mode === 'auto' ? '后台同步中' : '扫描中';
+        const namePart = scan.currentCharName ? ` · ${escapeHtml(scan.currentCharName)}` : '';
+        el.innerHTML = `
+            <span class="st-ledger-live-pill st-ledger-live-pill-active">
+                <span class="st-ledger-sync-spinner"></span>
+                <span>${label} ${scan.current}/${scan.total}${namePart}</span>
+            </span>
+            <button type="button" class="st-ledger-mini-btn" id="st-ledger-header-stop">停止</button>
+        `;
+        return;
+    }
+
+    const syncLabel =
+        store.lastFullSyncAt > 0
+            ? `已同步 · ${formatRelativeTime(store.lastFullSyncAt)}`
+            : '实时计数中';
+
+    el.innerHTML = `
+        <span class="st-ledger-live-pill" title="正在监听实时生成与发言事件">
+            <span class="st-ledger-live-dot"></span>
+            <span>${syncLabel}</span>
+        </span>
+    `;
 }
 
 /**
@@ -248,11 +349,50 @@ function renderModalBody() {
 }
 
 /**
- * Tab 1: Character Overview (角色总览)
+ * Collect selectable characters merging SillyTavern's loaded character list and ledger store.
  */
+function getSelectableCharacters() {
+    const store = getStore();
+    const context = getSTContext();
+    const map = new Map();
+
+    for (const entry of Object.values(store.characters || {})) {
+        map.set(entry.avatar, {
+            avatar: entry.avatar,
+            name: entry.name || entry.avatar,
+            hasScan: (entry.scannedSummary?.lastScannedAt || 0) > 0,
+            lastActiveAt: Math.max(entry.live?.lastActiveAt || 0, entry.scannedSummary?.lastScannedAt || 0),
+        });
+    }
+
+    if (Array.isArray(context?.characters)) {
+        for (const char of context.characters) {
+            if (!char?.avatar) continue;
+            if (!map.has(char.avatar)) {
+                map.set(char.avatar, {
+                    avatar: char.avatar,
+                    name: char.name || char.avatar,
+                    hasScan: false,
+                    lastActiveAt: 0,
+                });
+            } else if (char.name) {
+                map.get(char.avatar).name = char.name;
+            }
+        }
+    }
+
+    return Array.from(map.values()).sort(
+        (a, b) => Number(b.hasScan) - Number(a.hasScan) || b.lastActiveAt - a.lastActiveAt || a.name.localeCompare(b.name),
+    );
+}
+
+/* ============================================================================
+ * Tab 1: 角色总览 (Overview)
+ * ========================================================================== */
+
 function renderOverviewTab(container) {
-    const globalSummary = getGlobalSummary();
-    let rows = getCharacterSummaries();
+    const globalSummary = getMergedGlobalSummary();
+    let rows = getMergedCharacterSummaries();
 
     const query = state.searchQuery.trim().toLowerCase();
     if (query) {
@@ -267,6 +407,9 @@ function renderOverviewTab(container) {
 
     const rerollDisplay =
         globalSummary.rerollRate !== null ? `${globalSummary.rerollRate.toFixed(2)}x` : '—';
+    const effectiveTotalDisplay = globalSummary.hasAnyScan
+        ? formatNumber(globalSummary.effectiveFloors)
+        : '—';
 
     container.innerHTML = `
         <section class="st-ledger-kpi-grid">
@@ -278,9 +421,9 @@ function renderOverviewTab(container) {
                 <div class="st-ledger-kpi-label">累计真实生成</div>
                 <div class="st-ledger-kpi-value">${formatNumber(globalSummary.totalGenerations)}</div>
             </div>
-            <div class="st-ledger-kpi-card">
-                <div class="st-ledger-kpi-label">用户发言轮次</div>
-                <div class="st-ledger-kpi-value">${formatNumber(globalSummary.userTurns)}</div>
+            <div class="st-ledger-kpi-card" title="去重后的历史有效楼层总计">
+                <div class="st-ledger-kpi-label">去重有效楼层</div>
+                <div class="st-ledger-kpi-value">${effectiveTotalDisplay}</div>
             </div>
             <div class="st-ledger-kpi-card" title="(Swipe + 刷新) / 正常生成">
                 <div class="st-ledger-kpi-label">平均重 Roll 率</div>
@@ -300,6 +443,7 @@ function renderOverviewTab(container) {
                 <label class="st-ledger-select-label" for="st-ledger-sort">排序</label>
                 <select id="st-ledger-sort" class="st-ledger-select">
                     <option value="totalGenerations" ${state.sortBy === 'totalGenerations' ? 'selected' : ''}>累计真实生成</option>
+                    <option value="effectiveFloors" ${state.sortBy === 'effectiveFloors' ? 'selected' : ''}>去重有效楼层</option>
                     <option value="userTurns" ${state.sortBy === 'userTurns' ? 'selected' : ''}>用户轮次</option>
                     <option value="lastActiveAt" ${state.sortBy === 'lastActiveAt' ? 'selected' : ''}>最近活跃</option>
                     <option value="rerollRate" ${state.sortBy === 'rerollRate' ? 'selected' : ''}>平均重 Roll 率</option>
@@ -311,12 +455,12 @@ function renderOverviewTab(container) {
             rows.length === 0
                 ? `<div class="st-ledger-empty">
                         <div class="st-ledger-empty-title">${
-                            query ? '没有匹配的角色记录' : '尚未记录到实时对话数据'
+                            query ? '没有匹配的角色记录' : '尚未记录到对话数据'
                         }</div>
                         <div class="st-ledger-empty-desc">${
                             query
                                 ? '请尝试更换筛选关键词。'
-                                : '发送消息或触发 AI 回复（正常生成 / Swipe 新卡 / 刷新重写 / 续写）后，数据将自动记录并在此实时更新。'
+                                : '发送消息、触发 AI 回复，或前往「数据与扫描」执行历史扫描，数据将在此呈现。'
                         }</div>
                    </div>`
                 : `<div class="st-ledger-table-wrap">
@@ -330,7 +474,8 @@ function renderOverviewTab(container) {
                                     <th class="st-ledger-col-num">Swipe</th>
                                     <th class="st-ledger-col-num">刷新</th>
                                     <th class="st-ledger-col-num">续写</th>
-                                    <th class="st-ledger-col-num" title="去重后有效楼层（Phase 2 历史扫描填充）">有效楼层</th>
+                                    <th class="st-ledger-col-num" title="跨文件指纹去重后的有效楼层数">有效楼层</th>
+                                    <th class="st-ledger-col-num" title="历史聊天中的真实分叉点数">分支数</th>
                                     <th class="st-ledger-col-num" title="(Swipe + 刷新) / 正常生成">重 Roll 率</th>
                                     <th class="st-ledger-col-time">最近活跃</th>
                                 </tr>
@@ -368,6 +513,9 @@ function renderOverviewTab(container) {
 function sortCharacterRows(rows, sortBy) {
     const copy = rows.slice();
     copy.sort((a, b) => {
+        if (sortBy === 'effectiveFloors') {
+            return (b.effectiveFloors ?? -1) - (a.effectiveFloors ?? -1) || b.totalGenerations - a.totalGenerations;
+        }
         if (sortBy === 'userTurns') {
             return b.userTurns - a.userTurns || b.totalGenerations - a.totalGenerations;
         }
@@ -386,6 +534,7 @@ function sortCharacterRows(rows, sortBy) {
 
 function renderCharacterRow(row) {
     const effectiveDisplay = row.effectiveFloors !== null ? formatNumber(row.effectiveFloors) : '—';
+    const branchDisplay = row.branchCount !== null ? formatNumber(row.branchCount) : '—';
     const rerollDisplay = row.rerollRate !== null ? `${row.rerollRate.toFixed(2)}x` : '—';
 
     return `
@@ -400,95 +549,255 @@ function renderCharacterRow(row) {
             <td class="st-ledger-col-num">${formatNumber(row.swipe)}</td>
             <td class="st-ledger-col-num">${formatNumber(row.regenerate)}</td>
             <td class="st-ledger-col-num">${formatNumber(row.continue)}</td>
-            <td class="st-ledger-col-num st-ledger-muted">${effectiveDisplay}</td>
+            <td class="st-ledger-col-num ${row.effectiveFloors === null ? 'st-ledger-muted' : ''}">${effectiveDisplay}</td>
+            <td class="st-ledger-col-num ${row.branchCount === null ? 'st-ledger-muted' : ''}">${branchDisplay}</td>
             <td class="st-ledger-col-num">${rerollDisplay}</td>
             <td class="st-ledger-col-time st-ledger-muted">${formatDateTime(row.lastActiveAt)}</td>
         </tr>
     `;
 }
 
-/**
- * Tab 2: Time & Records (Phase 1 live bucket summary + Phase 2 preview)
- */
+/* ============================================================================
+ * Tab 2: 时间与纪录 (Time, Streaks, Sessions, Heatmap & 24h Distribution)
+ * ========================================================================== */
+
 function renderTimeTab(container) {
     const store = getStore();
-    const todayKey = toLocalDateKey(Date.now());
-    let todayGens = 0;
-    let todayUser = 0;
-    const allDayKeys = new Set();
+    const recordedChars = Object.values(store.characters || {}).sort(
+        (a, b) =>
+            Math.max(b.live?.lastActiveAt || 0, b.scannedSummary?.lastScannedAt || 0) -
+            Math.max(a.live?.lastActiveAt || 0, a.scannedSummary?.lastScannedAt || 0),
+    );
 
-    for (const entry of Object.values(store.characters)) {
-        for (const [dateKey, bucket] of Object.entries(entry.daily)) {
-            allDayKeys.add(dateKey);
-            if (dateKey === todayKey) {
-                todayGens += bucket.normal + bucket.swipe + bucket.regenerate + bucket.continue;
-                todayUser += bucket.userTurns;
+    if (
+        state.timeAvatarFilter !== 'all' &&
+        !store.characters?.[state.timeAvatarFilter]
+    ) {
+        state.timeAvatarFilter = 'all';
+    }
+
+    const analytics = computeTimeAnalytics(state.timeAvatarFilter, {
+        weeks: state.heatmapWeeks,
+    });
+
+    const peakVal = analytics.peakDay ? `${formatNumber(analytics.peakDay.totalTurns)} 轮` : '—';
+    const peakSub = analytics.peakDay
+        ? `${analytics.peakDay.dateKey} · 用户 ${analytics.peakDay.userTurns} / AI ${analytics.peakDay.aiGenerations}`
+        : '暂无记录';
+
+    const longestStreakVal = `${formatNumber(analytics.longestStreak.days)} 天`;
+    const longestStreakSub = analytics.longestStreak.startDate
+        ? `${analytics.longestStreak.startDate} ~ ${analytics.longestStreak.endDate}`
+        : '暂无连续记录';
+
+    const currentStreakVal = `${formatNumber(analytics.currentStreak.days)} 天`;
+    const currentStreakSub = analytics.currentStreak.startDate
+        ? `自 ${analytics.currentStreak.startDate} 起延续`
+        : '今日/昨日暂无活跃';
+
+    const sessionVal = analytics.longestDurationSession
+        ? formatDuration(analytics.longestDurationSession.durationMs)
+        : '—';
+    const sessionSub = analytics.longestDurationSession
+        ? `${analytics.longestDurationSession.dateKey} · ${formatNumber(analytics.longestDurationSession.turns)} 轮` +
+          (analytics.maxTurnsSession && analytics.maxTurnsSession.turns > analytics.longestDurationSession.turns
+              ? `（最高 ${formatNumber(analytics.maxTurnsSession.turns)} 轮）`
+              : '')
+        : '间隔 ≤ 30 分钟视为连聊';
+
+    container.innerHTML = `
+        <section class="st-ledger-toolbar">
+            <div class="st-ledger-toolbar-left">
+                <label class="st-ledger-select-label" for="st-ledger-time-char">统计范围</label>
+                <select id="st-ledger-time-char" class="st-ledger-select">
+                    <option value="all" ${state.timeAvatarFilter === 'all' ? 'selected' : ''}>全部角色</option>
+                    ${recordedChars
+                        .map(
+                            (c) =>
+                                `<option value="${escapeHtml(c.avatar)}" ${
+                                    state.timeAvatarFilter === c.avatar ? 'selected' : ''
+                                }>${escapeHtml(c.name || c.avatar)}</option>`,
+                        )
+                        .join('')}
+                </select>
+            </div>
+            <div class="st-ledger-toolbar-right">
+                <div class="st-ledger-segmented" role="group" aria-label="热力图时间范围">
+                    <button type="button" class="st-ledger-seg-btn ${state.heatmapWeeks === 26 ? 'st-ledger-seg-active' : ''}" data-weeks="26">近半年</button>
+                    <button type="button" class="st-ledger-seg-btn ${state.heatmapWeeks === 52 ? 'st-ledger-seg-active' : ''}" data-weeks="52">近一年</button>
+                </div>
+            </div>
+        </section>
+
+        <section class="st-ledger-kpi-grid">
+            <div class="st-ledger-kpi-card">
+                <div class="st-ledger-kpi-label">单日最高聊天</div>
+                <div class="st-ledger-kpi-value">${peakVal}</div>
+                <div class="st-ledger-kpi-sub">${escapeHtml(peakSub)}</div>
+            </div>
+            <div class="st-ledger-kpi-card">
+                <div class="st-ledger-kpi-label">历史最长连续天数</div>
+                <div class="st-ledger-kpi-value">${longestStreakVal}</div>
+                <div class="st-ledger-kpi-sub">${escapeHtml(longestStreakSub)}</div>
+            </div>
+            <div class="st-ledger-kpi-card">
+                <div class="st-ledger-kpi-label">当前连续天数</div>
+                <div class="st-ledger-kpi-value">${currentStreakVal}</div>
+                <div class="st-ledger-kpi-sub">${escapeHtml(currentStreakSub)}</div>
+            </div>
+            <div class="st-ledger-kpi-card">
+                <div class="st-ledger-kpi-label">最长单次沉浸连聊</div>
+                <div class="st-ledger-kpi-value st-ledger-kpi-sm">${escapeHtml(sessionVal)}</div>
+                <div class="st-ledger-kpi-sub">${escapeHtml(sessionSub)}</div>
+            </div>
+        </section>
+
+        <section class="st-ledger-panel">
+            <div class="st-ledger-panel-header">
+                <div>
+                    <h3 class="st-ledger-section-title">活跃热力图（近 ${analytics.heatmap.weeks} 周）</h3>
+                    <p class="st-ledger-section-desc">共 ${formatNumber(analytics.heatmap.totalActiveDays)} 个活跃日 · 悬浮格子查看当日明细</p>
+                </div>
+                <div class="st-ledger-heatmap-legend">
+                    <span>少</span>
+                    <span class="st-ledger-hm-cell st-ledger-hm-l0"></span>
+                    <span class="st-ledger-hm-cell st-ledger-hm-l1"></span>
+                    <span class="st-ledger-hm-cell st-ledger-hm-l2"></span>
+                    <span class="st-ledger-hm-cell st-ledger-hm-l3"></span>
+                    <span class="st-ledger-hm-cell st-ledger-hm-l4"></span>
+                    <span>多</span>
+                </div>
+            </div>
+            ${renderHeatmapHtml(analytics.heatmap)}
+        </section>
+
+        <section class="st-ledger-panel">
+            <div class="st-ledger-panel-header">
+                <div>
+                    <h3 class="st-ledger-section-title">24 小时活跃时段分布</h3>
+                    <p class="st-ledger-section-desc">
+                        ${
+                            analytics.hourly.total > 0
+                                ? `累计 ${formatNumber(analytics.hourly.total)} 次带时间戳交互 · 峰值时段：${analytics.hourly.peakHours.join('、')}`
+                                : '暂无带有效时间戳的交互记录'
+                        }
+                    </p>
+                </div>
+            </div>
+            ${renderHourlyChartHtml(analytics.hourly)}
+        </section>
+    `;
+
+    container.querySelector('#st-ledger-time-char')?.addEventListener('change', (e) => {
+        state.timeAvatarFilter = e.target.value;
+        renderTimeTab(container);
+    });
+
+    container.querySelectorAll('.st-ledger-seg-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const w = Number(btn.getAttribute('data-weeks'));
+            if (w === 26 || w === 52) {
+                state.heatmapWeeks = w;
+                renderTimeTab(container);
             }
+        });
+    });
+}
+
+function renderHeatmapHtml(heatmap) {
+    const monthLabelByWeek = new Map();
+    for (const m of heatmap.monthLabels) {
+        monthLabelByWeek.set(m.weekIndex, m.label);
+    }
+
+    const colsHtml = heatmap.columns
+        .map((col, wIdx) => {
+            const monthText = monthLabelByWeek.get(wIdx) || '';
+            const cellsHtml = col
+                .map((cell) => {
+                    if (cell.isFuture) {
+                        return '<span class="st-ledger-hm-cell st-ledger-hm-future"></span>';
+                    }
+                    const tip =
+                        cell.count > 0
+                            ? `${cell.dateKey}：共 ${cell.count} 轮（用户 ${cell.userTurns} · AI ${cell.aiGenerations}）`
+                            : `${cell.dateKey}：无记录`;
+                    return `<span class="st-ledger-hm-cell st-ledger-hm-l${cell.level}" title="${escapeHtml(tip)}"></span>`;
+                })
+                .join('');
+
+            return `
+                <div class="st-ledger-hm-col">
+                    <div class="st-ledger-hm-month">${escapeHtml(monthText)}</div>
+                    <div class="st-ledger-hm-days">${cellsHtml}</div>
+                </div>
+            `;
+        })
+        .join('');
+
+    return `
+        <div class="st-ledger-hm-scroll">
+            <div class="st-ledger-hm-wrap">
+                <div class="st-ledger-hm-weekdays">
+                    <span></span>
+                    <span>一</span>
+                    <span></span>
+                    <span>三</span>
+                    <span></span>
+                    <span>五</span>
+                    <span></span>
+                </div>
+                <div class="st-ledger-hm-grid">${colsHtml}</div>
+            </div>
+        </div>
+    `;
+}
+
+function renderHourlyChartHtml(hourly) {
+    const barsHtml = hourly.buckets
+        .map((b) => {
+            const height = b.count > 0 ? Math.max(4, Math.round(b.heightPct)) : 0;
+            const tip = `${b.label}–${b.shortLabel}:59 · ${formatNumber(b.count)} 次 (${b.pct.toFixed(1)}%)`;
+            const peakClass = b.isPeak ? 'st-ledger-bar-peak' : '';
+            return `
+                <div class="st-ledger-bar-col" title="${escapeHtml(tip)}">
+                    <div class="st-ledger-bar-track">
+                        <div class="st-ledger-bar-fill ${peakClass}" style="height: ${height}%"></div>
+                    </div>
+                    <div class="st-ledger-bar-label ${b.hour % 3 === 0 ? 'st-ledger-bar-label-major' : ''}">${b.shortLabel}</div>
+                </div>
+            `;
+        })
+        .join('');
+
+    return `<div class="st-ledger-bar-chart">${barsHtml}</div>`;
+}
+
+/* ============================================================================
+ * Tab 3: 分支图谱 (Branch Tree Topology)
+ * ========================================================================== */
+
+function renderBranchesTab(container) {
+    const selectable = getSelectableCharacters();
+    const store = getStore();
+    const scan = getScanState();
+
+    // Pick default character if none selected yet
+    if (!state.branchAvatar || !selectable.some((c) => c.avatar === state.branchAvatar)) {
+        const current = resolveCurrentContextCharacter();
+        if (current && selectable.some((c) => c.avatar === current.avatar)) {
+            state.branchAvatar = current.avatar;
+        } else if (selectable.length > 0) {
+            state.branchAvatar = selectable[0].avatar;
+        } else {
+            state.branchAvatar = '';
         }
     }
 
-    container.innerHTML = `
-        <section class="st-ledger-kpi-grid">
-            <div class="st-ledger-kpi-card">
-                <div class="st-ledger-kpi-label">今日日期桶</div>
-                <div class="st-ledger-kpi-value st-ledger-kpi-sm">${todayKey}</div>
-            </div>
-            <div class="st-ledger-kpi-card">
-                <div class="st-ledger-kpi-label">今日真实生成</div>
-                <div class="st-ledger-kpi-value">${formatNumber(todayGens)}</div>
-            </div>
-            <div class="st-ledger-kpi-card">
-                <div class="st-ledger-kpi-label">今日用户发言</div>
-                <div class="st-ledger-kpi-value">${formatNumber(todayUser)}</div>
-            </div>
-            <div class="st-ledger-kpi-card">
-                <div class="st-ledger-kpi-label">已记录活跃天数</div>
-                <div class="st-ledger-kpi-value">${formatNumber(allDayKeys.size)}</div>
-            </div>
-        </section>
-
-        <section class="st-ledger-placeholder-card">
-            <div class="st-ledger-badge">Phase 2</div>
-            <h3 class="st-ledger-section-title">活跃热力图、24 小时时段分布与连续纪录</h3>
-            <p class="st-ledger-section-desc">
-                Phase 1 已按日期与小时自动沉淀每日时间桶与 30 分钟连续会话区间。Phase 2 将在此呈现：
-            </p>
-            <ul class="st-ledger-feature-list">
-                <li>单日最高聊天纪录、历史最长连续天数与当前连续天数（Streak）</li>
-                <li>单次连续沉浸会话（Session，≤ 30 分钟间隔）最长时长与最高轮次</li>
-                <li>纯原生绘制的近半年活跃热力图与 24 小时（00:00–23:00）柱状图，支持全部/单角色切换</li>
-            </ul>
-        </section>
-    `;
-}
-
-/**
- * Tab 3: Branch Tree (Phase 2 preview)
- */
-function renderBranchesTab(container) {
-    container.innerHTML = `
-        <section class="st-ledger-placeholder-card">
-            <div class="st-ledger-badge">Phase 2</div>
-            <h3 class="st-ledger-section-title">分支世界线拓扑图谱（Branch Tree）</h3>
-            <p class="st-ledger-section-desc">
-                Phase 2 将接入历史聊天扫描器与 FNV-1a 消息指纹前缀树（Trie）算法：
-            </p>
-            <ul class="st-ledger-feature-list">
-                <li>选择角色后一键扫描全部历史聊天文件，自动合并共享父楼层并去重防重算</li>
-                <li>压缩无分叉的线性楼层段（如 <code>F1 - F42</code>），清晰呈现每个真实分叉节点</li>
-                <li>标注各分支名称、分叉楼层号、分支净深度与最后活跃时间</li>
-            </ul>
-        </section>
-    `;
-}
-
-/**
- * Tab 4: Data & Scan (JSON Export / Deduplicated Merge Import / Clear / Phase 2 Scan)
- */
-function renderDataTab(container) {
-    const store = getStore();
-    const charCount = Object.keys(store.characters).length;
-    const isConfirmingClear = Date.now() < state.confirmClearUntil;
+    const selectedMeta = selectable.find((c) => c.avatar === state.branchAvatar) || null;
+    const entry = state.branchAvatar ? store.characters?.[state.branchAvatar] : null;
+    const tree = entry?.branchTree || null;
+    const stats = tree?.stats || null;
 
     const statusBanner = state.statusMessage
         ? `<div class="st-ledger-banner st-ledger-banner-${escapeHtml(state.statusMessage.type)}">
@@ -498,19 +807,274 @@ function renderDataTab(container) {
 
     container.innerHTML = `
         ${statusBanner}
+        <section class="st-ledger-toolbar">
+            <div class="st-ledger-toolbar-left">
+                <label class="st-ledger-select-label" for="st-ledger-branch-char">选择角色</label>
+                <select id="st-ledger-branch-char" class="st-ledger-select" ${selectable.length === 0 ? 'disabled' : ''}>
+                    ${
+                        selectable.length === 0
+                            ? '<option value="">暂无可用角色</option>'
+                            : selectable
+                                  .map(
+                                      (c) =>
+                                          `<option value="${escapeHtml(c.avatar)}" ${
+                                              state.branchAvatar === c.avatar ? 'selected' : ''
+                                          }>${escapeHtml(c.name)}${c.hasScan ? '' : ' (未扫描)'}</option>`,
+                                  )
+                                  .join('')
+                    }
+                </select>
+            </div>
+            <div class="st-ledger-toolbar-right">
+                <button
+                    type="button"
+                    class="st-ledger-btn st-ledger-btn-primary"
+                    id="st-ledger-branch-refresh"
+                    ${!selectedMeta || scan.running ? 'disabled' : ''}
+                >
+                    ${scan.running ? '扫描中…' : '刷新当前角色分支'}
+                </button>
+            </div>
+        </section>
+
+        ${
+            !stats
+                ? `<div class="st-ledger-empty">
+                        <div class="st-ledger-empty-title">该角色尚未生成分支图谱</div>
+                        <div class="st-ledger-empty-desc">
+                            点击上方「刷新当前角色分支」，或前往「数据与扫描」执行扫描，即可还原该角色所有聊天文件的世界线分叉拓扑。
+                        </div>
+                   </div>`
+                : `
+                    <section class="st-ledger-kpi-grid">
+                        <div class="st-ledger-kpi-card">
+                            <div class="st-ledger-kpi-label">聊天文件数</div>
+                            <div class="st-ledger-kpi-value">${formatNumber(stats.chatCount)}</div>
+                        </div>
+                        <div class="st-ledger-kpi-card">
+                            <div class="st-ledger-kpi-label">去重有效楼层</div>
+                            <div class="st-ledger-kpi-value">${formatNumber(stats.effectiveFloors)}</div>
+                        </div>
+                        <div class="st-ledger-kpi-card">
+                            <div class="st-ledger-kpi-label">分叉点数</div>
+                            <div class="st-ledger-kpi-value">${formatNumber(stats.branchPoints)}</div>
+                        </div>
+                        <div class="st-ledger-kpi-card" title="总原始楼层 ${formatNumber(stats.totalRawFloors)} - 去重有效楼层 ${formatNumber(stats.effectiveFloors)}">
+                            <div class="st-ledger-kpi-label">重叠节省楼层</div>
+                            <div class="st-ledger-kpi-value">${formatNumber(stats.savedFloors)}</div>
+                        </div>
+                    </section>
+
+                    <section class="st-ledger-panel">
+                        <div class="st-ledger-panel-header">
+                            <div>
+                                <h3 class="st-ledger-section-title">分支世界线拓扑</h3>
+                                <p class="st-ledger-section-desc">
+                                    已压缩无分叉的连续线性楼层 · 点击节点左侧箭头可折叠或展开子树
+                                </p>
+                            </div>
+                        </div>
+                        <div class="st-ledger-tree-root" id="st-ledger-tree-root">
+                            ${
+                                tree.roots && tree.roots.length > 0
+                                    ? tree.roots.map((node, i) => renderBranchNodeHtml(node, `${state.branchAvatar}:${i}`, 0)).join('')
+                                    : '<div class="st-ledger-empty-desc">该角色暂无有效聊天消息。</div>'
+                            }
+                        </div>
+                    </section>
+                  `
+        }
+    `;
+
+    container.querySelector('#st-ledger-branch-char')?.addEventListener('change', (e) => {
+        state.branchAvatar = e.target.value;
+        state.statusMessage = null;
+        renderBranchesTab(container);
+    });
+
+    container.querySelector('#st-ledger-branch-refresh')?.addEventListener('click', async () => {
+        if (!selectedMeta) return;
+        state.statusMessage = null;
+        try {
+            await scanCharacterWithLock(
+                { avatar: selectedMeta.avatar, name: selectedMeta.name },
+                { force: true },
+            );
+            state.statusMessage = {
+                type: 'success',
+                text: `已完成「${selectedMeta.name}」的历史扫描与分支图谱更新。`,
+            };
+        } catch (err) {
+            state.statusMessage = {
+                type: 'error',
+                text: `扫描失败：${err?.message || '未知错误'}`,
+            };
+        }
+        if (state.isOpen && state.activeTab === 'branches') {
+            renderBranchesTab(container);
+        }
+    });
+
+    container.querySelector('#st-ledger-tree-root')?.addEventListener('click', (e) => {
+        const toggleBtn = e.target.closest('.st-ledger-tree-toggle');
+        if (!toggleBtn) return;
+        const nodeId = toggleBtn.getAttribute('data-node-id');
+        if (!nodeId) return;
+        if (state.collapsedNodes.has(nodeId)) {
+            state.collapsedNodes.delete(nodeId);
+        } else {
+            state.collapsedNodes.add(nodeId);
+        }
+        renderBranchesTab(container);
+    });
+}
+
+function renderBranchNodeHtml(node, nodeId, depth) {
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+    const isCollapsed = state.collapsedNodes.has(nodeId);
+
+    const floorRange =
+        node.startFloor === node.endFloor
+            ? `F${node.startFloor}`
+            : `F${node.startFloor} – F${node.endFloor}`;
+
+    const depthLabel = node.isGreetingOnly
+        ? '开场白'
+        : `净延伸 ${formatNumber(node.netDepth)} 层`;
+
+    const fileBadges = (node.files || [])
+        .map((f) => `<span class="st-ledger-tree-file" title="${escapeHtml(f)}">${escapeHtml(f)}</span>`)
+        .join('');
+
+    const branchBadge =
+        hasChildren && node.children.length > 1
+            ? `<span class="st-ledger-tree-fork-badge">${node.children.length} 条分支</span>`
+            : '';
+
+    const sharedBadge =
+        hasChildren && node.fileCount > 1
+            ? `<span class="st-ledger-tree-meta">共享 ${node.fileCount} 档</span>`
+            : '';
+
+    const totalBadge =
+        !hasChildren
+            ? `<span class="st-ledger-tree-meta">总 ${formatNumber(node.totalFloors)} 层</span>`
+            : '';
+
+    const timeText = node.lastActiveAt ? formatDateTime(node.lastActiveAt) : '';
+
+    return `
+        <div class="st-ledger-tree-item ${depth > 0 ? 'st-ledger-tree-child' : ''}">
+            <div class="st-ledger-tree-card ${node.isBranchPoint ? 'st-ledger-tree-card-fork' : ''}">
+                <div class="st-ledger-tree-main">
+                    ${
+                        hasChildren
+                            ? `<button type="button" class="st-ledger-tree-toggle" data-node-id="${escapeHtml(nodeId)}" aria-label="折叠或展开">
+                                   ${isCollapsed ? '▸' : '▾'}
+                               </button>`
+                            : '<span class="st-ledger-tree-leaf-dot"></span>'
+                    }
+                    <span class="st-ledger-tree-range">${floorRange}</span>
+                    <span class="st-ledger-tree-depth">${depthLabel}</span>
+                    ${branchBadge}
+                    ${sharedBadge}
+                    ${totalBadge}
+                    ${timeText ? `<span class="st-ledger-tree-time">${escapeHtml(timeText)}</span>` : ''}
+                </div>
+                ${
+                    node.preview
+                        ? `<div class="st-ledger-tree-preview">${escapeHtml(node.preview)}</div>`
+                        : ''
+                }
+                ${fileBadges ? `<div class="st-ledger-tree-files">${fileBadges}</div>` : ''}
+            </div>
+            ${
+                hasChildren && !isCollapsed
+                    ? `<div class="st-ledger-tree-children">
+                           ${node.children
+                               .map((child, idx) => renderBranchNodeHtml(child, `${nodeId}.${idx}`, depth + 1))
+                               .join('')}
+                       </div>`
+                    : ''
+            }
+        </div>
+    `;
+}
+
+/* ============================================================================
+ * Tab 4: 数据与扫描 (Auto-Scan Toggle, Manual Scans, JSON Export/Merge, Clear)
+ * ========================================================================== */
+
+function renderDataTab(container) {
+    const store = getStore();
+    const settings = getSettings();
+    const scan = getScanState();
+    const charCount = Object.keys(store.characters).length;
+    const isConfirmingClear = Date.now() < state.confirmClearUntil;
+
+    const statusBanner = state.statusMessage
+        ? `<div class="st-ledger-banner st-ledger-banner-${escapeHtml(state.statusMessage.type)}">
+                ${escapeHtml(state.statusMessage.text)}
+           </div>`
+        : '';
+
+    const pct = scan.total > 0 ? Math.min(100, Math.round((scan.current / scan.total) * 100)) : 0;
+
+    container.innerHTML = `
+        ${statusBanner}
 
         <section class="st-ledger-panel">
             <div class="st-ledger-panel-header">
                 <div>
-                    <h3 class="st-ledger-section-title">历史记录扫描</h3>
-                    <p class="st-ledger-section-desc">扫描角色历史聊天文件，计算去重有效楼层并构建分支世界线。</p>
+                    <h3 class="st-ledger-section-title">历史记录扫描与后台同步</h3>
+                    <p class="st-ledger-section-desc">
+                        按文件大小与最后消息时间增量比对，仅扫描有变动的角色，跨文件 FNV-1a 去重防止开分支重算。
+                    </p>
                 </div>
-                <span class="st-ledger-badge">Phase 2</span>
             </div>
+
+            <label class="st-ledger-toggle-row">
+                <input
+                    type="checkbox"
+                    id="st-ledger-autoscan-toggle"
+                    class="st-ledger-checkbox"
+                    ${settings.autoScanOnStartup ? 'checked' : ''}
+                />
+                <span>酒馆启动时自动后台增量同步（延迟 3 秒限速执行）</span>
+            </label>
+
             <div class="st-ledger-actions-row">
-                <button type="button" class="st-ledger-btn" disabled title="将在 Phase 2 启用">扫描当前角色</button>
-                <button type="button" class="st-ledger-btn" disabled title="将在 Phase 2 启用">扫描全部角色</button>
+                <button type="button" class="st-ledger-btn st-ledger-btn-primary" id="st-ledger-scan-current" ${scan.running ? 'disabled' : ''}>
+                    扫描当前角色
+                </button>
+                <button type="button" class="st-ledger-btn" id="st-ledger-scan-incremental" ${scan.running ? 'disabled' : ''}>
+                    全角色增量同步
+                </button>
+                <button type="button" class="st-ledger-btn" id="st-ledger-scan-force" ${scan.running ? 'disabled' : ''}>
+                    强制全量重扫
+                </button>
+                ${
+                    scan.running
+                        ? '<button type="button" class="st-ledger-btn st-ledger-btn-danger" id="st-ledger-scan-cancel">停止扫描</button>'
+                        : ''
+                }
             </div>
+
+            ${
+                scan.running
+                    ? `<div class="st-ledger-progress-wrap">
+                           <div class="st-ledger-progress-head">
+                               <span>正在同步 ${scan.current}/${scan.total}${scan.currentCharName ? ` · ${escapeHtml(scan.currentCharName)}` : ''}</span>
+                               <span>${pct}%</span>
+                           </div>
+                           <div class="st-ledger-progress-bar">
+                               <div class="st-ledger-progress-fill" style="width: ${pct}%"></div>
+                           </div>
+                       </div>`
+                    : `<div class="st-ledger-footnote">
+                           最近全量/增量同步：${store.lastFullSyncAt > 0 ? formatDateTime(store.lastFullSyncAt) : '尚未执行'}
+                       </div>`
+            }
         </section>
 
         <section class="st-ledger-panel">
@@ -518,7 +1082,7 @@ function renderDataTab(container) {
                 <div>
                     <h3 class="st-ledger-section-title">JSON 备份与防重合并</h3>
                     <p class="st-ledger-section-desc">
-                        导出轻量化聚合统计 JSON；导入时按角色头像主键与日期桶执行防重合并（重复导入同一份备份不会叠加翻倍）。
+                        导出轻量化聚合统计 JSON；导入时按角色头像主键与日期桶执行防重合并（兼容 Phase 1 与 Phase 2 备份）。
                     </p>
                 </div>
             </div>
@@ -558,6 +1122,37 @@ function renderDataTab(container) {
         </section>
     `;
 
+    container.querySelector('#st-ledger-autoscan-toggle')?.addEventListener('change', (e) => {
+        updateSettings({ autoScanOnStartup: Boolean(e.target.checked) });
+    });
+
+    container.querySelector('#st-ledger-scan-current')?.addEventListener('click', async () => {
+        state.statusMessage = null;
+        try {
+            const current = resolveCurrentContextCharacter();
+            if (!current) {
+                state.statusMessage = { type: 'error', text: '请先在酒馆中打开一个角色对话，再扫描当前角色。' };
+                renderModalBody();
+                return;
+            }
+            await scanCharacterWithLock(current, { force: true });
+            state.statusMessage = {
+                type: 'success',
+                text: `已完成当前角色「${current.name}」的历史扫描与分支去重。`,
+            };
+        } catch (err) {
+            state.statusMessage = {
+                type: 'error',
+                text: `扫描失败：${err?.message || '未知错误'}`,
+            };
+        }
+        if (state.isOpen && state.activeTab === 'data') renderModalBody();
+    });
+
+    container.querySelector('#st-ledger-scan-incremental')?.addEventListener('click', () => runBatchScan(false));
+    container.querySelector('#st-ledger-scan-force')?.addEventListener('click', () => runBatchScan(true));
+    container.querySelector('#st-ledger-scan-cancel')?.addEventListener('click', () => cancelScan());
+
     container.querySelector('#st-ledger-export-btn')?.addEventListener('click', handleExportJson);
 
     const importBtn = container.querySelector('#st-ledger-import-btn');
@@ -575,6 +1170,36 @@ function renderDataTab(container) {
         resetClearConfirmation();
         renderModalBody();
     });
+}
+
+async function runBatchScan(force) {
+    state.statusMessage = null;
+    try {
+        const res = await scanAllCharacters({ force, isAuto: false });
+        if (res?.busy) {
+            state.statusMessage = { type: 'info', text: '已有扫描任务正在运行，请等待完成或先点击停止。' };
+        } else if (res?.cancelled) {
+            state.statusMessage = {
+                type: 'info',
+                text: `已停止扫描：已完成 ${res.scannedCount} 个角色，跳过 ${res.skippedCount} 个未变动角色。`,
+            };
+        } else {
+            state.statusMessage = {
+                type: 'success',
+                text: `${force ? '强制全量重扫' : '增量同步'}完成：更新 ${res.scannedCount} 个角色，跳过 ${res.skippedCount} 个未变动角色${
+                    res.errorCount > 0 ? `，失败 ${res.errorCount} 个` : ''
+                }。`,
+            };
+        }
+    } catch (err) {
+        state.statusMessage = {
+            type: 'error',
+            text: `扫描失败：${err?.message || '未知错误'}`,
+        };
+    }
+    if (state.isOpen && state.activeTab === 'data') {
+        renderModalBody();
+    }
 }
 
 function handleExportJson() {
