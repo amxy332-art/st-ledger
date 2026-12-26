@@ -24,6 +24,11 @@ import {
     scanCharacterWithLock,
 } from './scanner.js';
 import {
+    POSTER_THEME_LIST,
+    createDefaultShareOptions,
+    generatePosterPng,
+} from './share.js';
+import {
     clearLedgerData,
     exportLedgerData,
     getSettings,
@@ -65,6 +70,15 @@ const state = {
     branchAvatar: '',
     collapsedNodes: new Set(),
     adjustAvatar: null,
+    shareTarget: null, // null | 'all' | character avatar
+    shareOptions: createDefaultShareOptions(),
+    sharePreviewDataUrl: '',
+    sharePreviewBlob: null,
+    shareFileName: '',
+    shareRendering: false,
+    shareError: '',
+    shareRenderSeq: 0,
+    shareDebounceTimer: null,
     openPickerId: null, // 'sort' | 'timeChar' | 'branchChar' | null
     pickerSearch: '',
     statusMessage: null, // { type: 'info' | 'success' | 'error', text: string }
@@ -121,6 +135,8 @@ export function initUI() {
             if (e.key === 'Escape' && state.isOpen) {
                 if (state.openPickerId) {
                     closeActivePicker();
+                } else if (state.shareTarget) {
+                    closeShareStudio();
                 } else if (state.adjustAvatar) {
                     closeAdjustDialog();
                 } else {
@@ -250,6 +266,7 @@ export function openModal(tab) {
     if (tab) state.activeTab = tab;
     state.isOpen = true;
     state.adjustAvatar = null;
+    state.shareTarget = null;
     state.openPickerId = null;
     state.pickerSearch = '';
     state.statusMessage = null;
@@ -264,6 +281,7 @@ export function openModal(tab) {
         renderModalTabs();
         renderModalBody();
         renderAdjustDialog();
+        renderShareStudio();
     }
 }
 
@@ -273,10 +291,16 @@ export function openModal(tab) {
 export function closeModal() {
     state.isOpen = false;
     state.adjustAvatar = null;
+    state.shareTarget = null;
+    if (state.shareDebounceTimer) {
+        clearTimeout(state.shareDebounceTimer);
+        state.shareDebounceTimer = null;
+    }
     state.openPickerId = null;
     state.pickerSearch = '';
     resetClearConfirmation();
     renderAdjustDialog();
+    renderShareStudio();
     const backdrop = document.getElementById(MODAL_ID);
     if (backdrop) {
         backdrop.classList.remove('st-ledger-open');
@@ -319,6 +343,7 @@ function ensureModalShell() {
 
             <main class="st-ledger-body" id="st-ledger-body"></main>
             <div id="st-ledger-adjust-slot"></div>
+            <div id="st-ledger-share-slot"></div>
         </div>
     `;
 
@@ -343,6 +368,7 @@ function ensureModalShell() {
             const prevTab = state.activeTab;
             state.activeTab = tab;
             state.adjustAvatar = null;
+            state.shareTarget = null;
             state.openPickerId = null;
             state.pickerSearch = '';
             state.statusMessage = null;
@@ -355,6 +381,7 @@ function ensureModalShell() {
 
             renderModalTabs();
             renderAdjustDialog();
+            renderShareStudio();
             const bodyEl = document.getElementById('st-ledger-body');
             if (bodyEl) bodyEl.scrollTop = 0;
             renderModalBody();
@@ -749,7 +776,14 @@ function renderOverviewTab(container) {
     });
 
     container.querySelector('.st-ledger-table')?.addEventListener('click', (e) => {
-        const adjustBtn = e.target.closest('.st-ledger-row-action-btn');
+        const shareBtn = e.target.closest('[data-share-avatar]');
+        if (shareBtn) {
+            const avatar = shareBtn.getAttribute('data-share-avatar');
+            if (avatar) openShareStudio(avatar);
+            return;
+        }
+
+        const adjustBtn = e.target.closest('[data-adjust-avatar]');
         if (adjustBtn) {
             const avatar = adjustBtn.getAttribute('data-adjust-avatar');
             if (avatar) openAdjustDialog(avatar);
@@ -868,12 +902,20 @@ function renderCharacterRow(row, rank) {
             <td class="st-ledger-col-num">${rerollDisplay}</td>
             <td class="st-ledger-col-time st-ledger-muted">${formatDateTime(row.lastActiveAt)}</td>
             <td class="st-ledger-col-action">
-                <button
-                    type="button"
-                    class="st-ledger-row-action-btn"
-                    data-adjust-avatar="${escapeHtml(row.avatar)}"
-                    title="手动校准该角色的统计数值"
-                >校准</button>
+                <div class="st-ledger-row-actions">
+                    <button
+                        type="button"
+                        class="st-ledger-row-action-btn"
+                        data-share-avatar="${escapeHtml(row.avatar)}"
+                        title="生成该角色的聊天数据分享海报"
+                    >海报</button>
+                    <button
+                        type="button"
+                        class="st-ledger-row-action-btn"
+                        data-adjust-avatar="${escapeHtml(row.avatar)}"
+                        title="手动校准该角色的统计数值"
+                    >校准</button>
+                </div>
             </td>
         </tr>
     `;
@@ -1088,6 +1130,12 @@ function renderTimeTab(container) {
                     options: pickerOptions,
                     value: state.timeAvatarFilter,
                 })}
+                <button
+                    type="button"
+                    class="st-ledger-btn"
+                    id="st-ledger-time-share"
+                    title="${state.timeAvatarFilter === 'all' ? '生成全角色综合档案海报' : '生成当前角色的聊天数据分享海报'}"
+                >生成海报</button>
             </div>
             <div class="st-ledger-toolbar-right">
                 <div class="st-ledger-segmented" role="group" aria-label="热力图时间范围">
@@ -1162,6 +1210,10 @@ function renderTimeTab(container) {
             state.branchAvatar = val;
         }
         renderTimeTab(container);
+    });
+
+    container.querySelector('#st-ledger-time-share')?.addEventListener('click', () => {
+        openShareStudio(state.timeAvatarFilter || 'all');
     });
 
     container.querySelectorAll('.st-ledger-seg-btn').forEach((btn) => {
@@ -1293,6 +1345,13 @@ function renderBranchesTab(container) {
                     placeholder: '暂无可用角色',
                     disabled: selectable.length === 0,
                 })}
+                <button
+                    type="button"
+                    class="st-ledger-btn"
+                    id="st-ledger-branch-share"
+                    ${!selectedMeta ? 'disabled' : ''}
+                    title="生成当前角色的聊天数据分享海报"
+                >生成海报</button>
             </div>
             <div class="st-ledger-toolbar-right">
                 <button
@@ -1360,6 +1419,12 @@ function renderBranchesTab(container) {
         if (val) state.timeAvatarFilter = val;
         state.statusMessage = null;
         renderBranchesTab(container);
+    });
+
+    container.querySelector('#st-ledger-branch-share')?.addEventListener('click', () => {
+        if (state.branchAvatar) {
+            openShareStudio(state.branchAvatar);
+        }
     });
 
     container.querySelector('#st-ledger-branch-refresh')?.addEventListener('click', async () => {
@@ -1850,3 +1915,352 @@ function resetClearConfirmation() {
         state.confirmTimer = null;
     }
 }
+
+/* ============================================================================
+ * Share Poster Preview Studio Sub-Panel (Modal Overlay)
+ * ========================================================================== */
+
+function resolveShareTargetLabel(targetAvatar) {
+    if (!targetAvatar || targetAvatar === 'all') return '全角色综合档案';
+    const store = getStore();
+    const entry = store.characters?.[targetAvatar];
+    if (entry?.name) return entry.name;
+    const context = getSTContext();
+    const found = Array.isArray(context?.characters)
+        ? context.characters.find((c) => c?.avatar === targetAvatar)
+        : null;
+    return found?.name || targetAvatar;
+}
+
+function openShareStudio(targetAvatar) {
+    const nextTarget = targetAvatar || 'all';
+    if (state.shareTarget !== nextTarget) {
+        state.sharePreviewDataUrl = '';
+        state.sharePreviewBlob = null;
+        state.shareFileName = '';
+    }
+    state.shareTarget = nextTarget;
+    state.shareError = '';
+    state.openPickerId = null;
+    state.adjustAvatar = null;
+    renderAdjustDialog();
+    renderShareStudio();
+    triggerShareRender();
+}
+
+function closeShareStudio() {
+    if (state.shareDebounceTimer) {
+        clearTimeout(state.shareDebounceTimer);
+        state.shareDebounceTimer = null;
+    }
+    state.shareTarget = null;
+    state.shareRendering = false;
+    state.shareError = '';
+    renderShareStudio();
+}
+
+function scheduleShareRenderDebounced() {
+    if (state.shareDebounceTimer) {
+        clearTimeout(state.shareDebounceTimer);
+    }
+    updateSharePreviewStatus(true);
+    state.shareDebounceTimer = setTimeout(() => {
+        state.shareDebounceTimer = null;
+        triggerShareRender();
+    }, 250);
+}
+
+function updateSharePreviewStatus(isRendering, errorText = '') {
+    const statusEl = document.getElementById('st-ledger-share-status');
+    if (statusEl) {
+        if (errorText) {
+            statusEl.textContent = errorText;
+            statusEl.className = 'st-ledger-share-status st-ledger-share-status-error';
+            statusEl.hidden = false;
+        } else if (isRendering) {
+            statusEl.textContent = '正在更新预览…';
+            statusEl.className = 'st-ledger-share-status';
+            statusEl.hidden = false;
+        } else {
+            statusEl.hidden = true;
+        }
+    }
+
+    const downloadBtn = document.getElementById('st-ledger-share-download');
+    if (downloadBtn) {
+        downloadBtn.disabled = !state.sharePreviewDataUrl || Boolean(errorText);
+    }
+}
+
+async function triggerShareRender() {
+    if (!state.shareTarget) return;
+    const seq = ++state.shareRenderSeq;
+    const target = state.shareTarget;
+    state.shareRendering = true;
+    state.shareError = '';
+    updateSharePreviewStatus(true);
+
+    try {
+        const result = await generatePosterPng(target, { ...state.shareOptions });
+        if (seq !== state.shareRenderSeq || state.shareTarget !== target) return;
+
+        state.sharePreviewDataUrl = result.dataUrl;
+        state.sharePreviewBlob = result.blob;
+        state.shareFileName = result.fileName;
+        state.shareRendering = false;
+
+        const imgEl = document.getElementById('st-ledger-share-img');
+        const placeholderEl = document.getElementById('st-ledger-share-placeholder');
+        if (imgEl) {
+            imgEl.src = result.dataUrl;
+            imgEl.hidden = false;
+        }
+        if (placeholderEl) {
+            placeholderEl.hidden = true;
+        }
+        updateSharePreviewStatus(false);
+    } catch (err) {
+        if (seq !== state.shareRenderSeq) return;
+        console.error('[st-ledger] Poster generation failed:', err);
+        state.shareRendering = false;
+        state.shareError = `生成失败：${err?.message || '未知错误'}`;
+        updateSharePreviewStatus(false, state.shareError);
+    }
+}
+
+function downloadSharePoster() {
+    if (!state.sharePreviewDataUrl && !state.sharePreviewBlob) return;
+    const fileName = state.shareFileName || `ledger-poster-${toLocalDateKey(Date.now()).replace(/-/g, '')}.png`;
+
+    let href = state.sharePreviewDataUrl;
+    let revokeLater = false;
+    if (state.sharePreviewBlob) {
+        href = URL.createObjectURL(state.sharePreviewBlob);
+        revokeLater = true;
+    }
+
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    if (revokeLater) {
+        setTimeout(() => URL.revokeObjectURL(href), 1500);
+    }
+}
+
+function renderShareStudio() {
+    const slot = document.getElementById('st-ledger-share-slot');
+    if (!slot) return;
+
+    if (!state.shareTarget) {
+        slot.innerHTML = '';
+        return;
+    }
+
+    const isGlobal = state.shareTarget === 'all';
+    const targetLabel = resolveShareTargetLabel(state.shareTarget);
+    const opts = state.shareOptions;
+
+    const themeCardsHtml = POSTER_THEME_LIST.map((t) => {
+        const active = opts.theme === t.id;
+        return `
+            <button
+                type="button"
+                class="st-ledger-share-theme-card ${active ? 'st-ledger-share-theme-active' : ''}"
+                data-share-theme="${escapeHtml(t.id)}"
+                aria-pressed="${active ? 'true' : 'false'}"
+            >
+                <span class="st-ledger-share-theme-swatches">
+                    <span class="st-ledger-share-swatch" style="background: ${t.swatch[0]}"></span>
+                    <span class="st-ledger-share-swatch" style="background: ${t.swatch[1]}"></span>
+                    <span class="st-ledger-share-swatch" style="background: ${t.swatch[2]}"></span>
+                </span>
+                <span class="st-ledger-share-theme-name">${escapeHtml(t.name)}</span>
+            </button>
+        `;
+    }).join('');
+
+    slot.innerHTML = `
+        <div class="st-ledger-share-backdrop" id="st-ledger-share-backdrop">
+            <div class="st-ledger-share-dialog" role="dialog" aria-modal="true" aria-label="海报预览工坊">
+                <div class="st-ledger-share-header">
+                    <div class="st-ledger-share-title-wrap">
+                        <h3 class="st-ledger-section-title">海报预览工坊 · ${escapeHtml(targetLabel)}</h3>
+                        <p class="st-ledger-section-desc">纯本地 Canvas 2x 高清绘制 · 零云端上传</p>
+                    </div>
+                    <button type="button" class="st-ledger-close-btn" id="st-ledger-share-close" aria-label="关闭海报工坊">×</button>
+                </div>
+
+                <div class="st-ledger-share-layout">
+                    <div class="st-ledger-share-stage">
+                        <div class="st-ledger-share-preview-scroll">
+                            <div
+                                class="st-ledger-share-status"
+                                id="st-ledger-share-status"
+                                ${state.shareRendering || state.shareError ? '' : 'hidden'}
+                            >${escapeHtml(state.shareError || '正在更新预览…')}</div>
+                            <div
+                                class="st-ledger-share-placeholder"
+                                id="st-ledger-share-placeholder"
+                                ${state.sharePreviewDataUrl ? 'hidden' : ''}
+                            >正在绘制高清海报…</div>
+                            <img
+                                id="st-ledger-share-img"
+                                class="st-ledger-share-preview-img"
+                                alt="聊天数据分享海报预览"
+                                ${state.sharePreviewDataUrl ? `src="${state.sharePreviewDataUrl}"` : 'hidden'}
+                            />
+                        </div>
+                        <div class="st-ledger-share-mobile-hint">
+                            手机端可直接长按上方海报保存至相册
+                        </div>
+                    </div>
+
+                    <aside class="st-ledger-share-controls">
+                        <div class="st-ledger-share-group">
+                            <div class="st-ledger-share-group-label">主题风格</div>
+                            <div class="st-ledger-share-themes">${themeCardsHtml}</div>
+                        </div>
+
+                        <div class="st-ledger-share-group">
+                            <div class="st-ledger-share-group-label">隐私与展示内容</div>
+
+                            <label class="st-ledger-share-toggle ${isGlobal ? 'st-ledger-share-toggle-disabled' : ''}">
+                                <input
+                                    type="checkbox"
+                                    class="st-ledger-checkbox"
+                                    data-share-opt="showAvatar"
+                                    ${opts.showAvatar && !isGlobal ? 'checked' : ''}
+                                    ${isGlobal ? 'disabled' : ''}
+                                />
+                                <span>显示角色头像${isGlobal ? '（综合档案使用印章）' : ''}</span>
+                            </label>
+
+                            <label class="st-ledger-share-toggle">
+                                <input
+                                    type="checkbox"
+                                    class="st-ledger-checkbox"
+                                    data-share-opt="showBranches"
+                                    ${opts.showBranches ? 'checked' : ''}
+                                />
+                                <span>展示分支世界线概览</span>
+                            </label>
+
+                            <label class="st-ledger-share-toggle st-ledger-share-toggle-sub ${!opts.showBranches ? 'st-ledger-share-toggle-disabled' : ''}" id="st-ledger-share-branch-names-row">
+                                <input
+                                    type="checkbox"
+                                    class="st-ledger-checkbox"
+                                    id="st-ledger-share-branch-names"
+                                    data-share-opt="includeBranchNames"
+                                    ${opts.includeBranchNames && opts.showBranches ? 'checked' : ''}
+                                    ${!opts.showBranches ? 'disabled' : ''}
+                                />
+                                <span>附带分支文件名（默认隐藏防泄隐私）</span>
+                            </label>
+
+                            <label class="st-ledger-share-toggle">
+                                <input
+                                    type="checkbox"
+                                    class="st-ledger-checkbox"
+                                    data-share-opt="showPersonaTags"
+                                    ${opts.showPersonaTags ? 'checked' : ''}
+                                />
+                                <span>显示自动画像标签</span>
+                            </label>
+
+                            <label class="st-ledger-share-toggle">
+                                <input
+                                    type="checkbox"
+                                    class="st-ledger-checkbox"
+                                    data-share-opt="showCharts"
+                                    ${opts.showCharts ? 'checked' : ''}
+                                />
+                                <span>包含热力图与 24 小时作息图</span>
+                            </label>
+                        </div>
+
+                        <div class="st-ledger-share-group">
+                            <label class="st-ledger-share-group-label" for="st-ledger-share-epigraph">自定义卷首语 / 寄语（可选）</label>
+                            <input
+                                type="text"
+                                id="st-ledger-share-epigraph"
+                                class="st-ledger-input st-ledger-share-epigraph-input"
+                                maxlength="160"
+                                placeholder="不填则自动收起，不占留白…"
+                                value="${escapeHtml(opts.epigraph || '')}"
+                            />
+                        </div>
+
+                        <div class="st-ledger-share-actions">
+                            <button
+                                type="button"
+                                class="st-ledger-btn st-ledger-btn-primary st-ledger-share-download-btn"
+                                id="st-ledger-share-download"
+                                ${!state.sharePreviewDataUrl ? 'disabled' : ''}
+                            >保存 PNG 海报</button>
+                            <button type="button" class="st-ledger-btn" id="st-ledger-share-back">返回</button>
+                        </div>
+                    </aside>
+                </div>
+            </div>
+        </div>
+    `;
+
+    slot.querySelector('#st-ledger-share-backdrop')?.addEventListener('click', (e) => {
+        if (e.target.id === 'st-ledger-share-backdrop') {
+            closeShareStudio();
+        }
+    });
+    slot.querySelector('#st-ledger-share-close')?.addEventListener('click', closeShareStudio);
+    slot.querySelector('#st-ledger-share-back')?.addEventListener('click', closeShareStudio);
+    slot.querySelector('#st-ledger-share-download')?.addEventListener('click', downloadSharePoster);
+
+    slot.querySelectorAll('[data-share-theme]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const themeId = btn.getAttribute('data-share-theme');
+            if (!themeId || state.shareOptions.theme === themeId) return;
+            state.shareOptions.theme = themeId;
+            slot.querySelectorAll('[data-share-theme]').forEach((b) => {
+                const isAct = b.getAttribute('data-share-theme') === themeId;
+                b.classList.toggle('st-ledger-share-theme-active', isAct);
+                b.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+            });
+            triggerShareRender();
+        });
+    });
+
+    slot.querySelectorAll('[data-share-opt]').forEach((input) => {
+        input.addEventListener('change', () => {
+            const key = input.getAttribute('data-share-opt');
+            if (!key) return;
+            state.shareOptions[key] = Boolean(input.checked);
+
+            if (key === 'showBranches') {
+                const subInput = slot.querySelector('#st-ledger-share-branch-names');
+                const subRow = slot.querySelector('#st-ledger-share-branch-names-row');
+                if (!state.shareOptions.showBranches) {
+                    state.shareOptions.includeBranchNames = false;
+                    if (subInput) {
+                        subInput.checked = false;
+                        subInput.disabled = true;
+                    }
+                    subRow?.classList.add('st-ledger-share-toggle-disabled');
+                } else {
+                    if (subInput) subInput.disabled = false;
+                    subRow?.classList.remove('st-ledger-share-toggle-disabled');
+                }
+            }
+
+            triggerShareRender();
+        });
+    });
+
+    slot.querySelector('#st-ledger-share-epigraph')?.addEventListener('input', (e) => {
+        state.shareOptions.epigraph = e.target.value;
+        scheduleShareRenderDebounced();
+    });
+}
+

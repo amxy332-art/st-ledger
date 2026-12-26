@@ -18,6 +18,17 @@ import {
     scanSingleCharacter,
 } from '../src/scanner.js';
 import {
+    POSTER_SCALE,
+    POSTER_THEMES,
+    POSTER_WIDTH,
+    buildPosterFileName,
+    buildSharePayload,
+    computePosterLayout,
+    derivePersonaTags,
+    getPosterTheme,
+    wrapTextLines,
+} from '../src/share.js';
+import {
     _resetFallbackStoreForTest,
     clearLedgerData,
     exportLedgerData,
@@ -831,3 +842,197 @@ test('12. SCAN_ALGO_VERSION === 3 triggers automatic rescan for v2 cached manife
     assert.equal(getStore().characters['V2Char.png'].scannedSummary.scanAlgoVersion, 3);
     assert.equal(getStore().characters['V2Char.png'].scannedSummary.effectiveFloors, 4);
 });
+
+test('13. Share poster payload assembly (with manualAdjust), persona tags, and strict branch filename privacy sanitization', () => {
+    setupMockSTContext([{ avatar: 'Noctis.png', name: 'Noctis' }]);
+
+    const d1 = new Date(2026, 11, 20, 2, 15, 0).getTime(); // 02:15 (late night)
+    const d2 = new Date(2026, 11, 26, 2, 30, 0).getTime();
+
+    // Live: 10 normal, 9 swipe (reroll = 0.9 >= 0.8 -> 精雕细琢), 10 userTurns
+    for (let i = 0; i < 10; i++) {
+        recordUserMessage('Noctis.png', 'Noctis', d2 + i * 30_000);
+        recordGeneration('Noctis.png', 'Noctis', 'normal', d2 + i * 30_000 + 5_000);
+    }
+    for (let i = 0; i < 9; i++) {
+        recordGeneration('Noctis.png', 'Noctis', 'swipe', d2 + 400_000 + i * 5_000);
+    }
+
+    const secretBranchA = 'SUPER_SECRET_PRIVATE_DIARY_WORLDLINE_ALPHA_VERY_LONG_FILENAME_12345';
+    const secretBranchB = 'PRIVATE_CONFESSION_BRANCH_BETA';
+
+    saveCharacterScanResult('Noctis.png', 'Noctis', {
+        effectiveFloors: 42,
+        effectiveUserFloors: 20,
+        effectiveAiFloors: 22,
+        effectiveSwipes: 5,
+        totalRawFloors: 70,
+        chatCount: 4,
+        branchCount: 3,
+        scannedAt: d2 + 500_000,
+        scanAlgoVersion: SCAN_ALGO_VERSION,
+        scannedDaily: {
+            '2026-12-20': { userTurns: 4, normal: 4, swipe: 2, hours: { '2': 10 }, aiHours: { '2': 6 }, userHours: { '2': 4 } },
+        },
+        scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+        scannedSessions: [{ start: d1, end: d1 + 105 * 60_000, turns: 16, aiTurns: 8 }],
+        branchTree: {
+            stats: { chatCount: 4, effectiveFloors: 42, totalRawFloors: 70, savedFloors: 28, branchPoints: 3 },
+            roots: [
+                {
+                    startFloor: 0,
+                    endFloor: 10,
+                    netDepth: 10,
+                    totalFloors: 10,
+                    fileCount: 4,
+                    files: [],
+                    children: [
+                        { startFloor: 11, endFloor: 30, netDepth: 20, totalFloors: 30, fileCount: 1, files: [secretBranchA], children: [] },
+                        { startFloor: 11, endFloor: 24, netDepth: 14, totalFloors: 24, fileCount: 1, files: [secretBranchB], children: [] },
+                    ],
+                },
+            ],
+        },
+        fileManifest: {},
+    });
+
+    // Apply manualAdjust (+5 normal, +2 regenerate, +8 effectiveFloors)
+    setCharacterManualAdjust('Noctis.png', {
+        userTurns: 0,
+        normal: 5,
+        swipe: 0,
+        regenerate: 2,
+        continue: 0,
+        effectiveFloors: 8,
+        note: '补录旧记录',
+    });
+
+    // Default payload: includeBranchNames is false by default -> zero branch filename leakage!
+    const defaultPayload = buildSharePayload('Noctis.png', { nowMs: d2 + 600_000 });
+    assert.equal(defaultPayload.metrics.normal, 19); // 10 live + 4 scanned + 5 manualAdjust
+    assert.equal(defaultPayload.metrics.swipe, 11); // 9 live + 2 scanned
+    assert.equal(defaultPayload.metrics.regenerate, 2);
+    assert.equal(defaultPayload.metrics.totalGenerations, 32);
+    assert.equal(defaultPayload.metrics.effectiveFloors, 50); // 42 + 8 manualAdjust
+    assert.equal(defaultPayload.metrics.hasManualAdjust, true);
+    assert.equal(defaultPayload.span.firstDate, '2026-12-20');
+    assert.equal(defaultPayload.span.lastDate, '2026-12-26');
+    assert.equal(defaultPayload.span.spanDays, 7);
+    assert.equal(defaultPayload.span.activeDays, 2);
+
+    // Deterministic persona tags: peak 02:00 -> 深夜守望者; reroll (11+2)/19 = 0.68 -> 从容推演; branches 3 -> 多线编织者
+    assert.ok(defaultPayload.personaTags.includes('深夜守望者'));
+    assert.ok(defaultPayload.personaTags.includes('从容推演'));
+    assert.ok(defaultPayload.personaTags.includes('多线编织者'));
+
+    // Privacy check: serialized default payload MUST NOT contain any branch filenames
+    assert.deepEqual(defaultPayload.branchInfo.branches, []);
+    const serialized = JSON.stringify(defaultPayload);
+    assert.equal(serialized.includes(secretBranchA), false, 'Default payload must strip secret branch A');
+    assert.equal(serialized.includes(secretBranchB), false, 'Default payload must strip secret branch B');
+
+    // Explicit opt-in includeBranchNames: true includes truncated branch names
+    const namedPayload = buildSharePayload('Noctis.png', {
+        nowMs: d2 + 600_000,
+        includeBranchNames: true,
+    });
+    assert.equal(namedPayload.branchInfo.branches.length, 2);
+    assert.ok(namedPayload.branchInfo.branches[0].name.endsWith('…'), 'Long branch filename must be truncated with ellipsis');
+    assert.equal(namedPayload.branchInfo.branches[1].name, secretBranchB);
+
+    // Global 'all' dossier payload works cleanly
+    const globalPayload = buildSharePayload('all', { nowMs: d2 + 600_000 });
+    assert.equal(globalPayload.isGlobal, true);
+    assert.equal(globalPayload.metrics.totalGenerations, 32);
+    assert.equal(globalPayload.options.showAvatar, false);
+
+    // Additional persona tag derivation checks
+    const tagsNight = derivePersonaTags(
+        { rerollRate: 0.05 },
+        { hourly: { total: 10, buckets: [{ hour: 23, aiCount: 10, isPeak: true }] }, longestDurationSession: { durationMs: 100 * 60_000 } },
+        { branchPoints: 1, chatCount: 1 },
+    );
+    assert.deepEqual(tagsNight, ['夜色伏案', '一镜到底', '深度沉浸']);
+
+    const tagsDay = derivePersonaTags(
+        { rerollRate: 1.2 },
+        { hourly: { total: 10, buckets: [{ hour: 14, aiCount: 10, isPeak: true }] }, longestDurationSession: null },
+        { branchPoints: 0, chatCount: 1 },
+    );
+    assert.deepEqual(tagsDay, ['白昼行者', '精雕细琢']);
+
+    assert.equal(buildPosterFileName('Alice / Wonderland', '2026-12-26'), 'ledger-Alice_Wonderland-20261226.png');
+});
+
+test('14. Share poster themes palette completeness & dynamic computePosterLayout height bounds', () => {
+    // 1. Verify all 3 editorial themes exist and are complete
+    for (const id of ['obsidian', 'parchment', 'slate']) {
+        const theme = POSTER_THEMES[id];
+        assert.ok(theme, `Theme ${id} must exist`);
+        assert.equal(theme.id, id);
+        assert.ok(theme.bg && theme.cardBg && theme.border && theme.textPrimary && theme.accent);
+        assert.ok(theme.barFill && theme.barPeak && theme.quoteBar);
+        assert.equal(Array.isArray(theme.heatmap), true);
+        assert.equal(theme.heatmap.length, 5);
+    }
+    assert.equal(getPosterTheme('unknown-id').id, 'obsidian');
+
+    // 2. Dynamic height layout tests across toggle combinations & long epigraph
+    const mockStore = {
+        characters: {
+            'LayoutChar.png': {
+                avatar: 'LayoutChar.png',
+                name: 'An Extraordinarily Long Character Title 跨越中英文换行的测试角色名',
+                live: { normal: 20, swipe: 5, regenerate: 1, continue: 0, userTurns: 20, lastActiveAt: Date.now() },
+                daily: { '2026-12-26': { userTurns: 20, normal: 20, swipe: 5, regenerate: 1, continue: 0, hours: { '22': 46 }, aiHours: { '22': 26 }, userHours: { '22': 20 } } },
+                scannedDaily: {},
+                scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+                scannedSummary: { effectiveFloors: 40, chatCount: 3, branchCount: 2, totalRawFloors: 55, lastScannedAt: Date.now() },
+                branchTree: {
+                    stats: { chatCount: 3, effectiveFloors: 40, totalRawFloors: 55, savedFloors: 15, branchPoints: 2 },
+                    roots: [
+                        { startFloor: 0, endFloor: 10, netDepth: 10, totalFloors: 10, fileCount: 3, files: ['main_line', 'alt_line_1', 'alt_line_2'], children: [] },
+                    ],
+                },
+                sessions: [],
+                scannedSessions: [],
+            },
+        },
+    };
+
+    const minimalPayload = buildSharePayload('LayoutChar.png', {
+        store: mockStore,
+        showCharts: false,
+        showBranches: false,
+        showPersonaTags: false,
+        epigraph: '',
+    });
+    const fullPayload = buildSharePayload('LayoutChar.png', {
+        store: mockStore,
+        showCharts: true,
+        showBranches: true,
+        includeBranchNames: true,
+        showPersonaTags: true,
+        epigraph: '这是一段用于测试中英文混合自动换行的长卷首语，包含 English words and punctuation，确保画布动态高度精确扩展且绝不截断或重叠。',
+    });
+
+    const minLayout = computePosterLayout(minimalPayload);
+    const fullLayout = computePosterLayout(fullPayload);
+
+    assert.equal(minLayout.width, POSTER_WIDTH);
+    assert.equal(minLayout.scale, POSTER_SCALE);
+    assert.ok(Number.isFinite(minLayout.height) && minLayout.height > 200);
+    assert.ok(Number.isFinite(fullLayout.height) && fullLayout.height > minLayout.height);
+    assert.equal(minLayout.masthead.epigraphBox, null, 'Empty epigraph should collapse without taking space');
+    assert.ok(fullLayout.masthead.epigraphBox && fullLayout.masthead.epigraphBox.lines.length >= 2);
+    assert.equal(minLayout.heatmapSection, null);
+    assert.equal(minLayout.branchesSection, null);
+    assert.ok(fullLayout.heatmapSection && fullLayout.hourlySection && fullLayout.branchesSection);
+    assert.ok(fullLayout.branchesSection.branches.length === 3);
+
+    // Mixed CJK/Latin text wrapping sanity check
+    const wrapped = wrapTextLines('Hello world 你好世界这是一段很长的测试文本', 160, 16);
+    assert.ok(wrapped.length >= 2);
+    assert.ok(wrapped.every((line) => line.length > 0));
+});
+
