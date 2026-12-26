@@ -1,13 +1,15 @@
 /**
- * Shareable Character Dossier Poster module for st-ledger (v0.2.3).
+ * Editorial Dossier Share Poster module for st-ledger (v0.2.4).
  * Pure browser Canvas 2D API rendering with zero external dependencies / CDNs.
- * Encapsulates:
- * - Editorial color themes (obsidian / parchment / slate)
- * - Deterministic persona tag derivation
- * - Privacy-first share payload assembly (branch filenames stripped by default)
- * - Dynamic poster layout & CJK/Latin mixed text wrapping
- * - Same-origin taint-free avatar loading with monogram seal fallback
- * - 2x retina PNG poster rendering (750px logical -> 1500px physical)
+ *
+ * Visual Language:
+ * - "Editorial Magazine / Archival Dossier" — pure paper/ink canvas with procedural paper grain,
+ *   razor-thin 1px hairline rules, generous 56px margins, and zero rounded gray dashboard boxes.
+ * - Typographic contrast across Serif (titles, hero numerals, epigraph, seal),
+ *   Monospace (catalog indices, date spans, ticks), and restrained Sans (micro labels).
+ * - Adaptive heatmap window (12–14w enlarged view for concise histories; 26w for long histories).
+ * - Architectural stem + smooth Bezier area curve for 24h rhythm with nonlinear scaling (pow 0.58).
+ * - Same-origin taint-free avatar loading with restrained Chinese serif square seal fallback.
  */
 
 import {
@@ -30,104 +32,106 @@ export const POSTER_WIDTH = 750;
 export const POSTER_SCALE = 2;
 
 const ONE_DAY_MS = 86400000;
-const PAD_X = 40;
-const CONTENT_W = POSTER_WIDTH - PAD_X * 2; // 670px
+const PAD_X = 56;
+const CONTENT_W = POSTER_WIDTH - PAD_X * 2; // 638px
 const MAX_EPIGRAPH_LEN = 160;
 const MAX_BRANCH_LIST = 5;
-const MAX_BRANCH_NAME_CHARS = 34;
+const MAX_BRANCH_NAME_CHARS = 32;
 
-const FONT_SANS =
-    '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif';
+const FONT_SERIF =
+    '"Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", Georgia, serif';
 const FONT_MONO =
-    'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+    '"SF Mono", "JetBrains Mono", Menlo, Consolas, monospace';
+const FONT_SANS =
+    '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, sans-serif';
 
 /**
- * Three restrained editorial magazine palettes.
+ * Three restrained editorial publication palettes (no clinical mint green).
  */
 export const POSTER_THEMES = {
     obsidian: {
         id: 'obsidian',
-        name: '暗夜刊物',
-        subtitle: 'Obsidian Press',
-        bg: '#141416',
-        cardBg: '#1C1C20',
-        cardAltBg: '#222228',
-        border: '#2E2E35',
-        divider: '#28282F',
-        textPrimary: '#EAEAEA',
-        textSecondary: '#A8A8B3',
-        textMuted: '#72727E',
-        accent: '#7EA894',
-        accentSoft: 'rgba(126, 168, 148, 0.14)',
-        accentBorder: 'rgba(126, 168, 148, 0.34)',
-        barFill: '#5E748C',
-        barPeak: '#82B09A',
-        barTrack: '#25252B',
-        heatmap: ['#24242A', '#30433B', '#426455', '#5B8773', '#7EB098'],
-        sealBg: '#23282E',
-        sealText: '#D8E2DC',
-        sealBorder: '#3B454F',
-        tagBg: '#22262B',
-        tagBorder: '#353C45',
-        tagText: '#C9D3DC',
-        quoteBar: '#7EA894',
-        swatch: ['#141416', '#1C1C20', '#7EA894'],
+        name: '墨夜刊物',
+        subtitle: 'OBSIDIAN PRESS',
+        bg: '#111112',
+        cardBg: '#161618',
+        border: 'rgba(237, 233, 225, 0.13)',
+        divider: 'rgba(237, 233, 225, 0.13)',
+        dividerStrong: 'rgba(237, 233, 225, 0.26)',
+        frameBorder: 'rgba(237, 233, 225, 0.08)',
+        textPrimary: '#EDE9E1',
+        textSecondary: '#969087',
+        textMuted: '#8A857D',
+        accent: '#C4A982',
+        accentSoft: 'rgba(196, 169, 130, 0.14)',
+        accentStroke: 'rgba(196, 169, 130, 0.45)',
+        barFill: 'rgba(237, 233, 225, 0.34)',
+        barPeak: '#C4A982',
+        curveFill: 'rgba(196, 169, 130, 0.11)',
+        curveStroke: 'rgba(196, 169, 130, 0.38)',
+        heatmap: ['#1D1C1B', '#3E362B', '#685945', '#967F61', '#C4A982'],
+        mixColors: ['#C4A982', '#8F7A5E', '#6E6962', '#4F4C47'],
+        sealBorder: 'rgba(196, 169, 130, 0.72)',
+        sealText: '#C4A982',
+        quoteBar: '#C4A982',
+        grainLight: true,
+        swatch: ['#111112', '#EDE9E1', '#C4A982'],
     },
     parchment: {
         id: 'parchment',
         name: '纸本档案',
-        subtitle: 'Parchment Archive',
+        subtitle: 'PARCHMENT ARCHIVE',
         bg: '#EAE2E2',
-        cardBg: '#F3EDED',
-        cardAltBg: '#EFE7E7',
-        border: '#D4C7C7',
-        divider: '#D8CCCC',
-        textPrimary: '#262324',
-        textSecondary: '#5B5254',
-        textMuted: '#887D80',
-        accent: '#B29595',
-        accentSoft: 'rgba(178, 149, 149, 0.16)',
-        accentBorder: 'rgba(178, 149, 149, 0.48)',
-        barFill: '#BFA7A7',
-        barPeak: '#946E72',
-        barTrack: '#E3D9D9',
-        heatmap: ['#E3DADA', '#D6C3C3', '#C4A6A6', '#AD878A', '#8F6468'],
-        sealBg: '#DFD3D3',
-        sealText: '#3A3133',
-        sealBorder: '#C7B5B5',
-        tagBg: '#ECE4E4',
-        tagBorder: '#CFC0C0',
-        tagText: '#493F41',
+        cardBg: '#EFE8E8',
+        border: 'rgba(35, 31, 32, 0.14)',
+        divider: 'rgba(35, 31, 32, 0.14)',
+        dividerStrong: 'rgba(35, 31, 32, 0.28)',
+        frameBorder: 'rgba(35, 31, 32, 0.09)',
+        textPrimary: '#231F20',
+        textSecondary: '#665A5C',
+        textMuted: '#6E6163',
+        accent: '#8F6A6C',
+        accentSoft: 'rgba(143, 106, 108, 0.14)',
+        accentStroke: 'rgba(143, 106, 108, 0.46)',
+        barFill: 'rgba(35, 31, 32, 0.28)',
+        barPeak: '#8F6A6C',
+        curveFill: 'rgba(178, 149, 149, 0.22)',
+        curveStroke: 'rgba(143, 106, 108, 0.48)',
+        heatmap: ['#DED4D4', '#CCB6B7', '#B69597', '#9F777A', '#83595D'],
+        mixColors: ['#8F6A6C', '#B29595', '#8C7E80', '#B8ACAC'],
+        sealBorder: 'rgba(143, 106, 108, 0.82)',
+        sealText: '#8F6A6C',
         quoteBar: '#B29595',
-        swatch: ['#EAE2E2', '#F3EDED', '#B29595'],
+        grainLight: false,
+        swatch: ['#EAE2E2', '#231F20', '#8F6A6C'],
     },
     slate: {
         id: 'slate',
-        name: '雾蓝极简',
-        subtitle: 'Slate Minimal',
-        bg: '#171C24',
-        cardBg: '#1F2733',
-        cardAltBg: '#252F3D',
-        border: '#313D4E',
-        divider: '#2B3646',
+        name: '雾蓝图录',
+        subtitle: 'SLATE CATALOGUE',
+        bg: '#131820',
+        cardBg: '#19202B',
+        border: 'rgba(226, 232, 240, 0.13)',
+        divider: 'rgba(226, 232, 240, 0.13)',
+        dividerStrong: 'rgba(226, 232, 240, 0.25)',
+        frameBorder: 'rgba(226, 232, 240, 0.08)',
         textPrimary: '#E2E8F0',
-        textSecondary: '#9AA8BC',
-        textMuted: '#6D7C91',
-        accent: '#7D9AB8',
-        accentSoft: 'rgba(125, 154, 184, 0.15)',
-        accentBorder: 'rgba(125, 154, 184, 0.36)',
-        barFill: '#556B84',
-        barPeak: '#88ACC9',
-        barTrack: '#26303E',
-        heatmap: ['#26303E', '#2F4156', '#405B78', '#5B7D9F', '#7FA5C8'],
-        sealBg: '#263140',
-        sealText: '#D6E2F0',
-        sealBorder: '#3B4B61',
-        tagBg: '#232D3B',
-        tagBorder: '#37465B',
-        tagText: '#C5D4E6',
-        quoteBar: '#7D9AB8',
-        swatch: ['#171C24', '#1F2733', '#7D9AB8'],
+        textSecondary: '#8B9BB0',
+        textMuted: '#7C8C9E',
+        accent: '#8EA7C2',
+        accentSoft: 'rgba(142, 167, 194, 0.14)',
+        accentStroke: 'rgba(142, 167, 194, 0.45)',
+        barFill: 'rgba(226, 232, 240, 0.30)',
+        barPeak: '#8EA7C2',
+        curveFill: 'rgba(142, 167, 194, 0.11)',
+        curveStroke: 'rgba(142, 167, 194, 0.40)',
+        heatmap: ['#1C232E', '#2D3C4E', '#475E77', '#69839F', '#8EA7C2'],
+        mixColors: ['#8EA7C2', '#647C96', '#4E5D70', '#384454'],
+        sealBorder: 'rgba(142, 167, 194, 0.72)',
+        sealText: '#8EA7C2',
+        quoteBar: '#8EA7C2',
+        grainLight: true,
+        swatch: ['#131820', '#E2E8F0', '#8EA7C2'],
     },
 };
 
@@ -163,7 +167,7 @@ export function createDefaultShareOptions() {
 /**
  * Truncate a string with an ellipsis if it exceeds maxChars.
  * @param {string} text
- * @param {number} [maxChars=34]
+ * @param {number} [maxChars=32]
  * @returns {string}
  */
 export function truncateText(text, maxChars = MAX_BRANCH_NAME_CHARS) {
@@ -173,6 +177,15 @@ export function truncateText(text, maxChars = MAX_BRANCH_NAME_CHARS) {
     if (chars.length <= maxChars) return str;
     if (maxChars <= 1) return '…';
     return `${chars.slice(0, maxChars - 1).join('')}…`;
+}
+
+/**
+ * Format YYYY-MM-DD as editorial dotted date YYYY.MM.DD.
+ * @param {string|null} dateKey
+ */
+function toDottedDate(dateKey) {
+    if (!dateKey) return '';
+    return String(dateKey).replace(/-/g, '.');
 }
 
 /**
@@ -191,6 +204,21 @@ function resolvePeakHour(hourly) {
         }
     }
     return best ? best.hour : null;
+}
+
+/**
+ * Nonlinear height scaling for the 24-hour rhythm chart so extreme peaks
+ * do not crush the remaining 23 hours flat against the baseline.
+ * @param {number} value
+ * @param {number} maxCount
+ * @returns {number} ratio in [0, 1]
+ */
+export function scaleHourlyValue(value, maxCount) {
+    const v = Number(value) || 0;
+    const m = Number(maxCount) || 0;
+    if (v <= 0 || m <= 0) return 0;
+    const raw = Math.min(1, v / m);
+    return Math.pow(raw, 0.58);
 }
 
 /**
@@ -331,6 +359,96 @@ function computeDateSpan(entries) {
 }
 
 /**
+ * Adaptively choose heatmap window width:
+ * - If all activity is within the most recent <= 12 weeks (or empty), zoom into a rich 12–14 week grid.
+ * - Otherwise preserve the full 26-week panorama.
+ * Also recalculates clean month labels and window active-day count aligned with masthead activeDays.
+ *
+ * @param {object} heatmap - 26-week heatmap matrix from computeTimeAnalytics
+ * @param {{ firstDate: string|null, lastDate: string|null, spanDays: number, activeDays: number }} span
+ * @param {number} [nowMs=Date.now()]
+ */
+export function selectAdaptiveHeatmapWindow(heatmap, span, nowMs = Date.now()) {
+    const allCols = Array.isArray(heatmap?.columns) ? heatmap.columns : [];
+    const totalCols = allCols.length;
+    if (totalCols === 0) {
+        return {
+            weeks: 12,
+            isCompactWindow: true,
+            columns: [],
+            monthLabels: [],
+            windowActiveDays: 0,
+            totalActiveDays: toNonNegInt(span?.activeDays),
+        };
+    }
+
+    // Find earliest active column inside the 26-week matrix
+    let earliestActiveCol = -1;
+    for (let w = 0; w < totalCols; w++) {
+        if (allCols[w].some((c) => !c.isFuture && (c.count > 0 || c.totalInteractions > 0))) {
+            earliestActiveCol = w;
+            break;
+        }
+    }
+
+    // Check if the character has history older than 12 weeks from now
+    const todayUtc = dateKeyToUtcMs(toLocalDateKey(nowMs));
+    const firstDateAgeDays =
+        span?.firstDate ? Math.max(0, Math.round((todayUtc - dateKeyToUtcMs(span.firstDate)) / ONE_DAY_MS)) : 0;
+    const activeWeeksFromEnd = earliestActiveCol >= 0 ? totalCols - earliestActiveCol : 0;
+
+    let targetWeeks = 26;
+    if (
+        (span?.activeDays || 0) === 0 ||
+        (firstDateAgeDays <= 84 && activeWeeksFromEnd <= 12)
+    ) {
+        // Concise history: enlarge to 12–14 weeks so the heatmap feels intentional and balanced
+        targetWeeks = activeWeeksFromEnd <= 10 ? 12 : Math.min(14, activeWeeksFromEnd + 2);
+    }
+
+    const displayCols = allCols.slice(-Math.min(targetWeeks, totalCols));
+
+    // Recompute clean month labels anchored to the first week each month appears in displayCols
+    const monthLabels = [];
+    let lastMonth = -1;
+    for (let w = 0; w < displayCols.length; w++) {
+        const col = displayCols[w];
+        if (!col || col.length === 0) continue;
+        // Prefer the week containing the 1st of a month, or column 0 for the starting month
+        let monthNum = Number(col[0].dateKey.slice(5, 7));
+        if (w > 0) {
+            const firstOfMonthCell = col.find((c) => !c.isFuture && c.dateKey.endsWith('-01'));
+            if (firstOfMonthCell) {
+                monthNum = Number(firstOfMonthCell.dateKey.slice(5, 7));
+            }
+        }
+        if (monthNum !== lastMonth) {
+            monthLabels.push({ weekIndex: w, label: `${monthNum}月` });
+            lastMonth = monthNum;
+        }
+    }
+
+    // Count active days in the displayed window consistently with masthead (totalInteractions > 0)
+    let windowActiveDays = 0;
+    for (const col of displayCols) {
+        for (const cell of col) {
+            if (!cell.isFuture && (cell.totalInteractions > 0 || cell.count > 0)) {
+                windowActiveDays += 1;
+            }
+        }
+    }
+
+    return {
+        weeks: displayCols.length,
+        isCompactWindow: displayCols.length < 26,
+        columns: displayCols,
+        monthLabels,
+        windowActiveDays,
+        totalActiveDays: Math.max(windowActiveDays, toNonNegInt(span?.activeDays)),
+    };
+}
+
+/**
  * Assemble the complete privacy-aware share poster payload.
  * Reuses computeMergedCharacterSummary / getMergedGlobalSummary & computeTimeAnalytics
  * so all numbers (including manualAdjust) strictly match the main Ledger UI.
@@ -360,7 +478,7 @@ export function buildSharePayload(targetAvatar = 'all', options = {}) {
         store,
     });
 
-    let title = '全部角色档案';
+    let title = '全角色综合档案';
     let avatar = null;
     let subtitle = '';
     let metrics = null;
@@ -381,7 +499,7 @@ export function buildSharePayload(targetAvatar = 'all', options = {}) {
         span = computeDateSpan(entries);
 
         title = '全角色综合档案';
-        subtitle = `共收录 ${formatNumber(globalSummary.characterCount)} 位角色`;
+        subtitle = `INDEXED ${formatNumber(globalSummary.characterCount)} CHARACTERS`;
 
         metrics = {
             totalGenerations: globalSummary.totalGenerations,
@@ -495,24 +613,24 @@ export function buildSharePayload(targetAvatar = 'all', options = {}) {
             : '—';
     const peakHourSub =
         peakHour !== null && timeAnalytics.hourly.buckets[peakHour]
-            ? `${formatNumber(timeAnalytics.hourly.buckets[peakHour].aiCount)} 轮 (${timeAnalytics.hourly.buckets[peakHour].pct.toFixed(0)}%)`
-            : '暂无时段记录';
+            ? `${formatNumber(timeAnalytics.hourly.buckets[peakHour].aiCount)} 轮 · ${timeAnalytics.hourly.buckets[peakHour].pct.toFixed(0)}%`
+            : '暂无记录';
 
     const highlights = {
         peakDayValue: timeAnalytics.peakDay
             ? `${formatNumber(timeAnalytics.peakDay.aiGenerations)} 轮`
             : '—',
-        peakDaySub: timeAnalytics.peakDay ? timeAnalytics.peakDay.dateKey : '暂无记录',
+        peakDaySub: timeAnalytics.peakDay ? toDottedDate(timeAnalytics.peakDay.dateKey) : '—',
         longestStreakValue: `${formatNumber(timeAnalytics.longestStreak.days)} 天`,
         longestStreakSub: timeAnalytics.longestStreak.startDate
-            ? `${timeAnalytics.longestStreak.startDate.slice(5)} ~ ${timeAnalytics.longestStreak.endDate.slice(5)}`
-            : '暂无连续记录',
+            ? `${toDottedDate(timeAnalytics.longestStreak.startDate).slice(5)} — ${toDottedDate(timeAnalytics.longestStreak.endDate).slice(5)}`
+            : '—',
         longestSessionValue: timeAnalytics.longestDurationSession
             ? formatDuration(timeAnalytics.longestDurationSession.durationMs)
             : '—',
         longestSessionSub: timeAnalytics.longestDurationSession
-            ? timeAnalytics.longestDurationSession.dateKey
-            : '暂无连聊记录',
+            ? toDottedDate(timeAnalytics.longestDurationSession.dateKey)
+            : '—',
         peakHourValue: peakHourDisplay,
         peakHourSub,
     };
@@ -529,6 +647,7 @@ export function buildSharePayload(targetAvatar = 'all', options = {}) {
           )
         : [];
 
+    const adaptiveHeatmap = selectAdaptiveHeatmapWindow(timeAnalytics.heatmap, span, nowMs);
     const generatedDate = toLocalDateKey(nowMs);
 
     return {
@@ -539,15 +658,17 @@ export function buildSharePayload(targetAvatar = 'all', options = {}) {
         subtitle,
         epigraph,
         generatedDate,
+        generatedDateDotted: toDottedDate(generatedDate),
+        generatedYear: generatedDate.slice(0, 4),
         eyebrow: isGlobal
-            ? 'LEDGER ARCHIVE · GLOBAL DOSSIER'
-            : 'LEDGER ARCHIVE · CHARACTER DOSSIER',
+            ? 'ARCHIVE // GLOBAL DOSSIER'
+            : 'ARCHIVE // CHARACTER DOSSIER',
         span,
         personaTags,
         metrics,
         highlights,
         charts: {
-            heatmap: timeAnalytics.heatmap,
+            heatmap: adaptiveHeatmap,
             hourly: timeAnalytics.hourly,
         },
         branchInfo,
@@ -573,10 +694,9 @@ function estimateTextWidth(text, fontSize) {
         if (code === 32) {
             w += fontSize * 0.3;
         } else if (code > 0x2e80) {
-            // CJK / fullwidth characters
             w += fontSize * 1.0;
         } else if (code >= 65 && code <= 90) {
-            w += fontSize * 0.65;
+            w += fontSize * 0.68;
         } else {
             w += fontSize * 0.56;
         }
@@ -607,7 +727,6 @@ export function wrapTextLines(text, maxWidth, fontSize, measureFn = null, maxLin
         const trimmed = para.trim();
         if (!trimmed) continue;
 
-        // Tokenize into Latin words (with trailing space) or individual CJK/punctuation chars
         const tokens = trimmed.match(/[A-Za-z0-9_'-]+[ \t]*|[\s]+|./gu) || [];
         let current = '';
 
@@ -629,7 +748,6 @@ export function wrapTextLines(text, maxWidth, fontSize, measureFn = null, maxLin
             if (measure(cleanToken.trimEnd()) <= safeMax) {
                 current = cleanToken;
             } else {
-                // Single long token (e.g., long URL/word) -> split character-by-character
                 let chunk = '';
                 for (const ch of Array.from(cleanToken)) {
                     if (chunk && measure(chunk + ch) > safeMax) {
@@ -662,62 +780,78 @@ export function wrapTextLines(text, maxWidth, fontSize, measureFn = null, maxLin
 }
 
 /**
- * Dynamically compute exact vertical geometry for all poster sections.
- * Pure function: runs cleanly in both browser Canvas 2D and Node.js unit tests.
+ * Dynamically compute exact vertical geometry for the Editorial Dossier layout.
+ * Pure function: runs identically in browser Canvas 2D and Node.js unit tests.
  *
  * @param {object} payload - Result from buildSharePayload
- * @param {{ measureTitle?: (s: string) => number, measureEpigraph?: (s: string) => number }} [measurers]
+ * @param {{ measureTitle?: (s: string, fontSize: number) => number, measureEpigraph?: (s: string) => number, hasAvatarImage?: boolean }} [measurers]
  */
 export function computePosterLayout(payload, measurers = {}) {
-    const titleFontSize = 30;
-    const titleLineHeight = 39;
-    const epigraphFontSize = 14;
-    const epigraphLineHeight = 22;
+    const titleStr = payload.title || '未命名角色';
+    const titleLen = Array.from(titleStr).length;
+    const titleFontSize = titleLen > 14 ? 42 : 50;
+    const titleLineHeight = Math.round(titleFontSize * 1.24);
+    const epigraphFontSize = 18;
+    const epigraphLineHeight = 30;
 
-    const avatarSize = 84;
-    const avatarGap = 20;
-    const titleMaxWidth = CONTENT_W - avatarSize - avatarGap;
+    const showPortrait = Boolean(payload.options?.showAvatar && measurers.hasAvatarImage);
+    const portraitSize = 92;
+    const sealSize = 48;
+    const rightReserve = showPortrait ? portraitSize + 24 : sealSize + 24;
+    const titleMaxWidth = CONTENT_W - rightReserve;
 
-    const titleLines = wrapTextLines(
-        payload.title || '未命名角色',
-        titleMaxWidth,
-        titleFontSize,
-        measurers.measureTitle || null,
-        3,
-    );
+    const titleMeasureFn = measurers.measureTitle
+        ? (s) => measurers.measureTitle(s, titleFontSize)
+        : null;
+    const titleLines = wrapTextLines(titleStr, titleMaxWidth, titleFontSize, titleMeasureFn, 3);
     const epigraphLines = payload.epigraph
         ? wrapTextLines(
               payload.epigraph,
-              CONTENT_W - 24,
+              CONTENT_W - 28,
               epigraphFontSize,
               measurers.measureEpigraph || null,
               4,
           )
         : [];
 
-    let y = 36;
+    let y = 46;
 
-    // 1. Masthead
+    // 1. Masthead (Eyebrow + double rule + Serif Title / Portrait or Seal + Span + Index Tags + Epigraph)
     const mastheadStartY = y;
     const eyebrowY = y;
-    y += 30; // Eyebrow + breathing space
+    y += 28; // Eyebrow baseline + double rule spacing
 
-    const headerRowY = y;
+    const headerRowY = y + 18;
     const titleBlockH = Math.max(1, titleLines.length) * titleLineHeight;
     const spanLineH = 22;
-    const subtitleExtraH = payload.subtitle ? 20 : 0;
-    const headerRightH = titleBlockH + 8 + spanLineH + subtitleExtraH;
-    const headerRowH = Math.max(avatarSize, headerRightH);
-    y += headerRowH;
+    const subtitleH = payload.subtitle ? 20 : 0;
+    const leftBlockH = titleBlockH + 12 + spanLineH + subtitleH;
+    const rightBlockH = showPortrait ? portraitSize : sealSize;
+    const headerRowH = Math.max(leftBlockH, rightBlockH);
+    y = headerRowY + headerRowH;
 
+    // Editorial index line for persona tags (slash-separated, no pill boxes)
+    let tagsSection = null;
+    if (payload.options?.showPersonaTags && Array.isArray(payload.personaTags) && payload.personaTags.length > 0) {
+        y += 18;
+        tagsSection = {
+            y,
+            height: 22,
+            tags: payload.personaTags,
+        };
+        y += 22;
+    }
+
+    // Open-air serif epigraph quote (no background box)
     let epigraphBox = null;
     if (epigraphLines.length > 0) {
-        y += 18;
-        const epH = epigraphLines.length * epigraphLineHeight + 16;
+        y += 24;
+        const epH = epigraphLines.length * epigraphLineHeight + 6;
         epigraphBox = {
             y,
             height: epH,
             lines: epigraphLines,
+            fontSize: epigraphFontSize,
             lineHeight: epigraphLineHeight,
         };
         y += epH;
@@ -726,10 +860,12 @@ export function computePosterLayout(payload, measurers = {}) {
     const masthead = {
         y: mastheadStartY,
         eyebrowY,
+        doubleRuleY: eyebrowY + 18,
         headerRowY,
         headerRowH,
-        avatarSize,
-        avatarGap,
+        showPortrait,
+        portraitSize,
+        sealSize,
         titleLines,
         titleFontSize,
         titleLineHeight,
@@ -737,63 +873,63 @@ export function computePosterLayout(payload, measurers = {}) {
         height: y - mastheadStartY,
     };
 
-    // 2. Persona tags (optional)
-    let tagsSection = null;
-    if (payload.options?.showPersonaTags && Array.isArray(payload.personaTags) && payload.personaTags.length > 0) {
-        y += 18;
-        tagsSection = {
-            y,
-            height: 30,
-            tags: payload.personaTags,
-        };
-        y += 30;
-    }
+    // 2. Hero Typographic Band (3-column serif big numbers + breakdown bar + 4-column highlights)
+    y += 32;
+    const heroTopY = y;
+    const heroNumbersH = 104;
+    const breakdownY = heroTopY + heroNumbersH + 8;
+    const breakdownH = 38;
+    const highlightsY = breakdownY + breakdownH + 16;
+    const highlightsH = 74;
+    const heroBottomY = highlightsY + highlightsH;
 
-    // 3. Core 2x2 Metrics Matrix + Breakdown
-    y += 22;
-    const metricsY = y;
-    const metricCardH = 92;
-    const metricGap = 12;
-    const breakdownH = 26;
-    const metricsH = metricCardH * 2 + metricGap + 12 + breakdownH;
     const metricsSection = {
-        y: metricsY,
-        cardW: (CONTENT_W - metricGap) / 2,
-        cardH: metricCardH,
-        gap: metricGap,
-        breakdownY: metricsY + metricCardH * 2 + metricGap + 12,
-        height: metricsH,
+        y: heroTopY,
+        numbersY: heroTopY + 18,
+        numbersH: heroNumbersH,
+        colW: CONTENT_W / 3,
+        breakdownY,
+        breakdownH,
+        height: breakdownY + breakdownH - heroTopY,
     };
-    y += metricsH;
 
-    // 4. Highlights Bar (4 compact cards)
-    y += 16;
-    const highlightsY = y;
-    const highlightsH = 82;
-    const highlightGap = 10;
     const highlightsSection = {
         y: highlightsY,
-        cardW: (CONTENT_W - highlightGap * 3) / 4,
-        cardH: highlightsH,
-        gap: highlightGap,
+        colW: CONTENT_W / 4,
         height: highlightsH,
     };
-    y += highlightsH;
 
-    // 5. Charts (optional: 26-week heatmap + 24h bar chart)
+    y = heroBottomY;
+
+    // 3. Adaptive Heatmap & 4. 24-Hour Architectural Rhythm
     let heatmapSection = null;
     let hourlySection = null;
     if (payload.options?.showCharts) {
-        y += 18;
-        const hmH = 224;
+        const hmWeeks = Math.max(1, payload.charts?.heatmap?.weeks || 26);
+        const weekdayReserve = 24;
+        const availW = CONTENT_W - weekdayReserve;
+        const cellGap = hmWeeks <= 14 ? 7 : 4;
+        const maxCell = hmWeeks <= 14 ? 32 : 20;
+        const cellSize = Math.max(
+            12,
+            Math.min(maxCell, Math.floor((availW - (hmWeeks - 1) * cellGap) / hmWeeks)),
+        );
+        const gridH = 7 * cellSize + 6 * cellGap;
+
+        y += 34;
+        const hmH = 54 + gridH + 10;
         heatmapSection = {
             y,
             height: hmH,
+            weeks: hmWeeks,
+            cellSize,
+            cellGap,
+            gridH,
         };
         y += hmH;
 
-        y += 14;
-        const hrH = 196;
+        y += 30;
+        const hrH = 186;
         hourlySection = {
             y,
             height: hrH,
@@ -801,19 +937,18 @@ export function computePosterLayout(payload, measurers = {}) {
         y += hrH;
     }
 
-    // 6. Branches Worldline Summary (optional)
+    // 5. Worldline Brief (open hairline 4-column band + optional clean index list)
     let branchesSection = null;
     if (payload.options?.showBranches && payload.branchInfo?.hasBranchData) {
-        y += 18;
+        y += 30;
         const branchList =
             payload.options.includeBranchNames && Array.isArray(payload.branchInfo.branches)
                 ? payload.branchInfo.branches
                 : [];
-        const baseBranchH = 108;
-        const listHeaderH = branchList.length > 0 ? 26 : 0;
+        const baseBranchH = 98;
+        const listGap = branchList.length > 0 ? 16 : 0;
         const listRowsH = branchList.length * 26;
-        const listBottomPad = branchList.length > 0 ? 10 : 0;
-        const brH = baseBranchH + listHeaderH + listRowsH + listBottomPad;
+        const brH = baseBranchH + listGap + listRowsH;
 
         branchesSection = {
             y,
@@ -824,13 +959,13 @@ export function computePosterLayout(payload, measurers = {}) {
         y += brH;
     }
 
-    // 7. Footer
-    y += 26;
+    // 6. Editorial Footer (double hairline rule + catalog line)
+    y += 38;
     const footerSection = {
         y,
-        height: 36,
+        height: 40,
     };
-    y += footerSection.height + 24;
+    y += footerSection.height + 28;
 
     return {
         width: POSTER_WIDTH,
@@ -877,7 +1012,6 @@ function loadImageFromDataUrl(dataUrl) {
 /**
  * Safely load a character's avatar from same-origin SillyTavern endpoints as a DataURL Image.
  * Guarantees canvas.toDataURL() will never throw a SecurityError.
- * Returns null on failure so the renderer gracefully falls back to a geometric monogram seal.
  *
  * @param {string|null} avatar
  * @param {typeof fetch} [fetchImpl]
@@ -910,7 +1044,7 @@ export async function loadAvatarImageSafely(avatar, fetchImpl = globalThis.fetch
             avatarCache.set(avatar, img);
             return img;
         } catch {
-            // Try fallback URL or degrade to monogram seal
+            // Try fallback URL or degrade to serif seal
         }
     }
 
@@ -919,7 +1053,51 @@ export async function loadAvatarImageSafely(avatar, fetchImpl = globalThis.fetch
 }
 
 /* ============================================================================
- * Native Canvas 2D Drawing Primitives & Poster Renderer
+ * Procedural Film / Paper Grain Texture (Zero External Assets)
+ * ========================================================================== */
+
+/** @type {Map<string, HTMLCanvasElement>} */
+const grainTileCache = new Map();
+
+/**
+ * Create a deterministic 128x128 monochrome noise tile for subtle paper/film grain.
+ * @param {boolean} lightNoise - true for dark themes (light speckles), false for parchment (dark speckles)
+ */
+function getGrainTile(lightNoise) {
+    const key = lightNoise ? 'light' : 'dark';
+    if (grainTileCache.has(key)) return grainTileCache.get(key);
+    if (typeof document === 'undefined') return null;
+
+    const tile = document.createElement('canvas');
+    tile.width = 128;
+    tile.height = 128;
+    const tctx = tile.getContext('2d');
+    if (!tctx || typeof tctx.createImageData !== 'function') return null;
+
+    const imgData = tctx.createImageData(128, 128);
+    const data = imgData.data;
+    // Fast deterministic LCG PRNG so every render has refined consistent grain
+    let seed = lightNoise ? 133742 : 918273;
+    const tone = lightNoise ? 245 : 28;
+
+    for (let i = 0; i < data.length; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const rnd = (seed >>> 24) / 255;
+        // Subtle 0.025 max alpha paper texture
+        const alpha = Math.round(rnd * 255 * 0.028);
+        data[i] = tone;
+        data[i + 1] = tone;
+        data[i + 2] = tone;
+        data[i + 3] = alpha;
+    }
+
+    tctx.putImageData(imgData, 0, 0);
+    grainTileCache.set(key, tile);
+    return tile;
+}
+
+/* ============================================================================
+ * Native Canvas 2D Editorial Primitives & Poster Renderer
  * ========================================================================== */
 
 function traceRoundRect(ctx, x, y, w, h, r) {
@@ -939,69 +1117,87 @@ function fillRoundRect(ctx, x, y, w, h, r, fillStyle) {
     ctx.fill();
 }
 
-function strokeRoundRect(ctx, x, y, w, h, r, strokeStyle, lineWidth = 1) {
-    traceRoundRect(ctx, x, y, w, h, r);
-    ctx.strokeStyle = strokeStyle;
+function drawHairlineH(ctx, x1, x2, y, color, lineWidth = 1) {
+    const snapped = Math.round(y) + 0.5;
+    ctx.strokeStyle = color;
     ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    ctx.moveTo(x1, snapped);
+    ctx.lineTo(x2, snapped);
     ctx.stroke();
 }
 
-function drawCard(ctx, x, y, w, h, r, theme, bgOverride = null) {
-    fillRoundRect(ctx, x, y, w, h, r, bgOverride || theme.cardBg);
-    strokeRoundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, r, theme.border, 1);
+function drawHairlineV(ctx, x, y1, y2, color, lineWidth = 1) {
+    const snapped = Math.round(x) + 0.5;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    ctx.moveTo(snapped, y1);
+    ctx.lineTo(snapped, y2);
+    ctx.stroke();
+}
+
+function drawDoubleRule(ctx, x1, x2, y, primaryColor, secondaryColor, flip = false) {
+    if (!flip) {
+        drawHairlineH(ctx, x1, x2, y, primaryColor, 1);
+        drawHairlineH(ctx, x1, x2, y + 3, secondaryColor, 0.5);
+    } else {
+        drawHairlineH(ctx, x1, x2, y, secondaryColor, 0.5);
+        drawHairlineH(ctx, x1, x2, y + 3, primaryColor, 1);
+    }
 }
 
 /**
- * Draw either the cropped avatar image or a restrained geometric monogram seal.
+ * Draw a refined portrait (92x92, subtle 4px corners + hairline inset) when avatar is enabled & loaded.
  */
-function drawAvatarOrSeal(ctx, x, y, size, title, avatarImage, showAvatar, theme) {
-    const radius = 14;
-    if (showAvatar && avatarImage && avatarImage.width > 0 && avatarImage.height > 0) {
-        ctx.save();
-        traceRoundRect(ctx, x, y, size, size, radius);
-        ctx.clip();
+function drawEditorialPortrait(ctx, x, y, size, avatarImage, theme) {
+    const radius = 4;
+    ctx.save();
+    traceRoundRect(ctx, x, y, size, size, radius);
+    ctx.clip();
 
-        // Object-fit: cover crop
-        const srcRatio = avatarImage.width / avatarImage.height;
-        let sx = 0;
-        let sy = 0;
-        let sw = avatarImage.width;
-        let sh = avatarImage.height;
-        if (srcRatio > 1) {
-            sw = avatarImage.height;
-            sx = (avatarImage.width - sw) / 2;
-        } else if (srcRatio < 1) {
-            sh = avatarImage.width;
-            sy = (avatarImage.height - sh) / 2;
-        }
-        ctx.drawImage(avatarImage, sx, sy, sw, sh, x, y, size, size);
-        ctx.restore();
-        strokeRoundRect(ctx, x + 0.5, y + 0.5, size - 1, size - 1, radius, theme.border, 1);
-        return;
+    const srcRatio = avatarImage.width / avatarImage.height;
+    let sx = 0;
+    let sy = 0;
+    let sw = avatarImage.width;
+    let sh = avatarImage.height;
+    if (srcRatio > 1) {
+        sw = avatarImage.height;
+        sx = (avatarImage.width - sw) / 2;
+    } else if (srcRatio < 1) {
+        sh = avatarImage.width;
+        sy = (avatarImage.height - sh) / 2;
     }
+    ctx.drawImage(avatarImage, sx, sy, sw, sh, x, y, size, size);
+    ctx.restore();
 
-    // Geometric monogram seal
-    fillRoundRect(ctx, x, y, size, size, radius, theme.sealBg);
-    strokeRoundRect(ctx, x + 0.5, y + 0.5, size - 1, size - 1, radius, theme.sealBorder, 1);
-    strokeRoundRect(ctx, x + 6.5, y + 6.5, size - 13, size - 13, radius - 4, theme.border, 1);
-
-    // Subtle corner accent ticks
-    ctx.strokeStyle = theme.accent;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(x + 12, y + 12);
-    ctx.lineTo(x + 19, y + 12);
-    ctx.moveTo(x + 12, y + 12);
-    ctx.lineTo(x + 12, y + 19);
-    ctx.moveTo(x + size - 12, y + size - 12);
-    ctx.lineTo(x + size - 19, y + size - 12);
-    ctx.moveTo(x + size - 12, y + size - 12);
-    ctx.lineTo(x + size - 12, y + size - 19);
+    // Outer hairline + delicate inner inset border
+    traceRoundRect(ctx, x + 0.5, y + 0.5, size - 1, size - 1, radius);
+    ctx.strokeStyle = theme.dividerStrong;
+    ctx.lineWidth = 1;
     ctx.stroke();
 
-    const firstChar = Array.from(String(title || 'L').trim())[0] || 'L';
+    traceRoundRect(ctx, x + 3.5, y + 3.5, size - 7, size - 7, Math.max(1, radius - 2));
+    ctx.strokeStyle = theme.frameBorder;
+    ctx.lineWidth = 0.75;
+    ctx.stroke();
+}
+
+/**
+ * Draw a restrained Chinese serif square seal (48x48, thin accent frame, zero corner crosshairs).
+ */
+function drawEditorialSeal(ctx, x, y, size, title, theme) {
+    ctx.strokeStyle = theme.sealBorder;
+    ctx.lineWidth = 1.25;
+    ctx.strokeRect(x + 0.5, y + 0.5, size - 1, size - 1);
+
+    ctx.strokeStyle = theme.accentSoft;
+    ctx.lineWidth = 0.75;
+    ctx.strokeRect(x + 4.5, y + 4.5, size - 9, size - 9);
+
+    const firstChar = Array.from(String(title || '档').trim())[0] || '档';
     ctx.fillStyle = theme.sealText;
-    ctx.font = `600 34px ${FONT_SANS}`;
+    ctx.font = `600 24px ${FONT_SERIF}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(firstChar.toUpperCase(), x + size / 2, y + size / 2 + 1);
@@ -1010,83 +1206,89 @@ function drawAvatarOrSeal(ctx, x, y, size, title, avatarImage, showAvatar, theme
 }
 
 /**
- * Draw the 26-week activity heatmap inside its card.
+ * Draw the borderless editorial adaptive heatmap section.
  */
-function drawHeatmapCard(ctx, section, heatmap, theme) {
+function drawEditorialHeatmap(ctx, section, heatmap, theme) {
     const x = PAD_X;
     const y = section.y;
     const w = CONTENT_W;
-    const h = section.height;
 
-    drawCard(ctx, x, y, w, h, 10, theme);
+    // Top section rule
+    drawHairlineH(ctx, x, x + w, y, theme.divider, 1);
 
-    // Card title
+    // Header row
+    const titleY = y + 24;
     ctx.fillStyle = theme.textPrimary;
-    ctx.font = `600 13.5px ${FONT_SANS}`;
-    ctx.fillText('近 26 周活跃热力图', x + 20, y + 28);
+    ctx.font = `500 13px ${FONT_SANS}`;
+    ctx.fillText(`活跃热力图`, x, titleY);
 
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `400 11.5px ${FONT_SANS}`;
-    ctx.fillText(`共 ${formatNumber(heatmap.totalActiveDays)} 个活跃日`, x + 150, y + 28);
+    const windowSummary =
+        heatmap.totalActiveDays > heatmap.windowActiveDays
+            ? `近 ${heatmap.weeks} 周 · 窗口内活跃 ${formatNumber(heatmap.windowActiveDays)} 天 / 累计 ${formatNumber(heatmap.totalActiveDays)} 天`
+            : `近 ${heatmap.weeks} 周 · 活跃 ${formatNumber(heatmap.windowActiveDays)} 天`;
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 11px ${FONT_MONO}`;
+    ctx.fillText(windowSummary, x + 78, titleY);
 
-    // Top-right 5-level legend
+    // High-contrast top-right legend (uses theme.textSecondary, >= 4.5:1)
     const legendCell = 10;
     const legendGap = 3;
-    const legendRight = x + w - 20;
-    ctx.font = `400 10.5px ${FONT_SANS}`;
-    ctx.fillStyle = theme.textMuted;
+    const legendRight = x + w;
+    ctx.font = `400 11px ${FONT_SANS}`;
+    ctx.fillStyle = theme.textSecondary;
     ctx.textAlign = 'right';
-    ctx.fillText('多', legendRight, y + 27);
+    ctx.fillText('多', legendRight, titleY);
     let lx = legendRight - 18 - legendCell;
     for (let lvl = 4; lvl >= 0; lvl--) {
-        fillRoundRect(ctx, lx, y + 18, legendCell, legendCell, 2.5, theme.heatmap[lvl]);
+        fillRoundRect(ctx, lx, titleY - 9, legendCell, legendCell, 2, theme.heatmap[lvl]);
         lx -= legendCell + legendGap;
     }
-    ctx.fillText('少', lx + legendCell - 2, y + 27);
+    ctx.fillText('少', lx + legendCell - 3, titleY);
     ctx.textAlign = 'left';
 
-    // Grid geometry: 26 cols x 7 rows
-    const cols = Array.isArray(heatmap.columns) ? heatmap.columns.slice(-26) : [];
+    // Grid geometry
+    const cols = Array.isArray(heatmap.columns) ? heatmap.columns : [];
+    const cellSize = section.cellSize;
+    const cellGap = section.cellGap;
     const weekCount = Math.max(1, cols.length);
-    const cellSize = 18;
-    const cellGap = 4;
-    const weekdayW = 22;
     const gridW = weekCount * cellSize + (weekCount - 1) * cellGap;
-    const gridStartX = x + Math.max(20 + weekdayW, Math.floor((w - (gridW + weekdayW)) / 2) + weekdayW);
-    const monthY = y + 54;
-    const gridStartY = y + 64;
+    const weekdayW = 22;
+    const gridStartX = x + weekdayW + Math.max(0, Math.floor((w - weekdayW - gridW) / 2));
+    const monthY = y + 48;
+    const gridStartY = y + 58;
 
-    // Month labels
+    // Month labels with clean spacing
     const monthByWeek = new Map();
     for (const m of heatmap.monthLabels || []) {
         monthByWeek.set(m.weekIndex, m.label);
     }
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `400 10.5px ${FONT_SANS}`;
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 10.5px ${FONT_MONO}`;
     let lastLabelRight = -1;
     for (let wIdx = 0; wIdx < cols.length; wIdx++) {
         const label = monthByWeek.get(wIdx);
         if (!label) continue;
         const cx = gridStartX + wIdx * (cellSize + cellGap);
-        if (cx > lastLabelRight + 6) {
+        if (cx > lastLabelRight + 8) {
             ctx.fillText(label, cx, monthY);
             lastLabelRight = cx + ctx.measureText(label).width;
         }
     }
 
-    // Weekday labels (一 / 三 / 五)
+    // Weekday ticks
     const weekdayLabels = { 1: '一', 3: '三', 5: '五' };
-    ctx.fillStyle = theme.textMuted;
+    ctx.fillStyle = theme.textSecondary;
     ctx.font = `400 10px ${FONT_SANS}`;
     ctx.textAlign = 'right';
     for (const [rowIdxStr, txt] of Object.entries(weekdayLabels)) {
         const rowIdx = Number(rowIdxStr);
-        const cy = gridStartY + rowIdx * (cellSize + cellGap) + cellSize * 0.72;
-        ctx.fillText(txt, gridStartX - 7, cy);
+        const cy = gridStartY + rowIdx * (cellSize + cellGap) + cellSize * 0.7;
+        ctx.fillText(txt, gridStartX - 8, cy);
     }
     ctx.textAlign = 'left';
 
-    // Cells
+    // Crisp editorial square cells (subtle 2px radius)
+    const cellRadius = cellSize >= 22 ? 3 : 2;
     for (let wIdx = 0; wIdx < cols.length; wIdx++) {
         const col = cols[wIdx];
         const cx = gridStartX + wIdx * (cellSize + cellGap);
@@ -1095,107 +1297,185 @@ function drawHeatmapCard(ctx, section, heatmap, theme) {
             if (cell.isFuture) continue;
             const cy = gridStartY + dIdx * (cellSize + cellGap);
             const color = theme.heatmap[Math.min(4, Math.max(0, cell.level || 0))];
-            fillRoundRect(ctx, cx, cy, cellSize, cellSize, 3.5, color);
+            fillRoundRect(ctx, cx, cy, cellSize, cellSize, cellRadius, color);
         }
     }
 }
 
 /**
- * Draw the 24-hour rhythm bar chart inside its card.
+ * Draw the borderless 24-hour rhythm chart using an architectural stem plot
+ * layered over a whisper-soft smooth Bezier area curve with nonlinear height scaling.
  */
-function drawHourlyCard(ctx, section, hourly, theme) {
+function drawEditorialHourly(ctx, section, hourly, theme) {
     const x = PAD_X;
     const y = section.y;
     const w = CONTENT_W;
-    const h = section.height;
 
-    drawCard(ctx, x, y, w, h, 10, theme);
+    drawHairlineH(ctx, x, x + w, y, theme.divider, 1);
 
+    // Header
+    const titleY = y + 24;
     ctx.fillStyle = theme.textPrimary;
-    ctx.font = `600 13.5px ${FONT_SANS}`;
-    ctx.fillText('24 小时作息节律', x + 20, y + 28);
+    ctx.font = `500 13px ${FONT_SANS}`;
+    ctx.fillText('24 小时作息节律', x, titleY);
 
     const peakText =
         hourly.total > 0 && hourly.peakHours?.length > 0
-            ? `峰值时段 ${hourly.peakHours.slice(0, 2).join('、')}`
-            : '暂无带时间戳记录';
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `400 11.5px ${FONT_SANS}`;
+            ? `PEAK ${hourly.peakHours.slice(0, 2).join(' / ')}  ·  ${formatNumber(hourly.total)} TURNS`
+            : 'NO TIMESTAMPS YET';
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 11px ${FONT_MONO}`;
     ctx.textAlign = 'right';
-    ctx.fillText(peakText, x + w - 20, y + 28);
+    ctx.fillText(peakText, x + w, titleY);
     ctx.textAlign = 'left';
 
-    const chartX = x + 22;
-    const chartW = w - 44;
-    const chartTop = y + 58;
-    const chartH = 98;
-    const chartBottom = chartTop + chartH;
+    // Plot area (zero background battery slots!)
+    const plotX = x + 10;
+    const plotW = w - 20;
+    const plotTop = y + 58;
+    const plotH = 98;
+    const baselineY = plotTop + plotH;
 
-    // Subtle baseline
-    ctx.strokeStyle = theme.divider;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(chartX, chartBottom + 0.5);
-    ctx.lineTo(chartX + chartW, chartBottom + 0.5);
-    ctx.stroke();
+    // Subtle mid-height reference hairline
+    ctx.save();
+    ctx.setLineDash([2, 4]);
+    drawHairlineH(ctx, plotX, plotX + plotW, plotTop + plotH * 0.5, theme.frameBorder, 1);
+    ctx.restore();
 
     const buckets = Array.isArray(hourly.buckets) ? hourly.buckets : [];
-    const barGap = 6;
-    const barW = (chartW - barGap * 23) / 24;
-    const majorTicks = new Set([0, 6, 12, 18, 23]);
+    const maxCount = hourly.maxCount || 0;
+    const stepX = plotW / 23;
 
+    const points = [];
     for (let i = 0; i < 24; i++) {
-        const b = buckets[i] || { hour: i, shortLabel: String(i).padStart(2, '0'), aiCount: 0, heightPct: 0, isPeak: false };
-        const bx = chartX + i * (barW + barGap);
+        const b = buckets[i] || {
+            hour: i,
+            shortLabel: String(i).padStart(2, '0'),
+            aiCount: 0,
+            isPeak: false,
+        };
+        const scaled = scaleHourlyValue(b.aiCount, maxCount);
+        const hPx = b.aiCount > 0 ? Math.max(6, scaled * (plotH - 6)) : 0;
+        points.push({
+            x: plotX + i * stepX,
+            y: baselineY - hPx,
+            bucket: b,
+            active: b.aiCount > 0,
+        });
+    }
 
-        // Background track
-        fillRoundRect(ctx, bx, chartTop, barW, chartH, 3.5, theme.barTrack);
+    // Layer 1: Smooth Bezier area ribbon & whisper-thin curve stroke
+    if (maxCount > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, baselineY);
+        ctx.lineTo(points[0].x, points[0].y);
+        for (let i = 0; i < points.length - 1; i++) {
+            const p0 = points[i];
+            const p1 = points[i + 1];
+            const midX = (p0.x + p1.x) / 2;
+            ctx.bezierCurveTo(midX, p0.y, midX, p1.y, p1.x, p1.y);
+        }
+        ctx.lineTo(points[points.length - 1].x, baselineY);
+        ctx.closePath();
+        ctx.fillStyle = theme.curveFill;
+        ctx.fill();
 
-        if (b.aiCount > 0) {
-            const fillH = Math.max(5, Math.round((b.heightPct / 100) * chartH));
-            const by = chartBottom - fillH;
-            fillRoundRect(ctx, bx, by, barW, fillH, 3.5, b.isPeak ? theme.barPeak : theme.barFill);
+        // Top curve hairline
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, points[0].y);
+        for (let i = 0; i < points.length - 1; i++) {
+            const p0 = points[i];
+            const p1 = points[i + 1];
+            const midX = (p0.x + p1.x) / 2;
+            ctx.bezierCurveTo(midX, p0.y, midX, p1.y, p1.x, p1.y);
+        }
+        ctx.strokeStyle = theme.curveStroke;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    // Layer 2: Crisp baseline
+    drawHairlineH(ctx, plotX - 4, plotX + plotW + 4, baselineY, theme.dividerStrong, 1);
+
+    // Layer 3: Architectural vertical stems + top micro dots + peak annotations
+    const majorTicks = new Set([0, 6, 12, 18, 23]);
+    let lastPeakLabelX = -100;
+
+    for (let i = 0; i < points.length; i++) {
+        const pt = points[i];
+        const b = pt.bucket;
+
+        if (pt.active) {
+            // Vertical stem
+            ctx.strokeStyle = b.isPeak ? theme.barPeak : theme.barFill;
+            ctx.lineWidth = b.isPeak ? 2 : 1.25;
+            ctx.beginPath();
+            ctx.moveTo(pt.x, baselineY);
+            ctx.lineTo(pt.x, pt.y);
+            ctx.stroke();
+
+            // Micro top dot
+            ctx.fillStyle = b.isPeak ? theme.barPeak : theme.textSecondary;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, b.isPeak ? 3.5 : 2.2, 0, Math.PI * 2);
+            ctx.fill();
 
             if (b.isPeak) {
-                ctx.fillStyle = theme.accent;
-                ctx.font = `600 10.5px ${FONT_MONO}`;
-                ctx.textAlign = 'center';
-                ctx.fillText(formatNumber(b.aiCount), bx + barW / 2, Math.max(y + 49, by - 5));
+                // Subtle editorial halo ring around peak point
+                ctx.strokeStyle = theme.accentStroke;
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y, 6.5, 0, Math.PI * 2);
+                ctx.stroke();
+
+                if (pt.x - lastPeakLabelX > 28) {
+                    ctx.fillStyle = theme.accent;
+                    ctx.font = `600 11px ${FONT_MONO}`;
+                    ctx.textAlign = 'center';
+                    ctx.fillText(formatNumber(b.aiCount), pt.x, Math.max(y + 47, pt.y - 11));
+                    lastPeakLabelX = pt.x;
+                }
             }
+        } else {
+            // Minimal tick mark on baseline for quiet hours
+            ctx.fillStyle = theme.divider;
+            ctx.fillRect(pt.x - 0.5, baselineY - 2, 1, 2);
         }
 
         if (majorTicks.has(i)) {
             ctx.fillStyle = theme.textSecondary;
-            ctx.font = `500 10.5px ${FONT_MONO}`;
+            ctx.font = `400 10.5px ${FONT_MONO}`;
             ctx.textAlign = 'center';
-            ctx.fillText(b.shortLabel, bx + barW / 2, chartBottom + 18);
+            ctx.fillText(b.shortLabel, pt.x, baselineY + 18);
         }
     }
     ctx.textAlign = 'left';
 }
 
 /**
- * Draw the worldline/branch overview card.
+ * Draw the borderless 4-column Worldline Brief section with optional indexed branch list.
  */
-function drawBranchesCard(ctx, section, branchInfo, theme) {
+function drawEditorialBranches(ctx, section, branchInfo, theme) {
     const x = PAD_X;
     const y = section.y;
     const w = CONTENT_W;
-    const h = section.height;
 
-    drawCard(ctx, x, y, w, h, 10, theme);
+    drawHairlineH(ctx, x, x + w, y, theme.divider, 1);
 
+    const titleY = y + 24;
     ctx.fillStyle = theme.textPrimary;
-    ctx.font = `600 13.5px ${FONT_SANS}`;
-    ctx.fillText('世界线分支概览', x + 20, y + 28);
+    ctx.font = `500 13px ${FONT_SANS}`;
+    ctx.fillText('世界线简报', x, titleY);
 
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `400 11px ${FONT_SANS}`;
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 11px ${FONT_MONO}`;
     ctx.textAlign = 'right';
     ctx.fillText(
-        section.branches.length > 0 ? '已附带主要分支档案名' : '已隐去具体分支文件名',
-        x + w - 20,
-        y + 28,
+        section.branches.length > 0 ? '附带主要分支档案名' : '分支名已隐去',
+        x + w,
+        titleY,
     );
     ctx.textAlign = 'left';
 
@@ -1203,66 +1483,63 @@ function drawBranchesCard(ctx, section, branchInfo, theme) {
         { label: '世界线文件', value: formatNumber(branchInfo.chatCount) },
         { label: '去重有效楼层', value: formatNumber(branchInfo.effectiveFloors) },
         { label: '分叉节点', value: formatNumber(branchInfo.branchPoints) },
-        { label: '重叠节省楼层', value: formatNumber(branchInfo.savedFloors) },
+        { label: '重叠节省', value: formatNumber(branchInfo.savedFloors) },
     ];
-    const statY = y + 48;
-    const statW = (w - 40) / cols.length;
+    const colW = w / cols.length;
+    const rowY = y + 46;
 
     cols.forEach((col, idx) => {
-        const cx = x + 20 + idx * statW;
+        const cx = x + idx * colW;
         if (idx > 0) {
-            ctx.strokeStyle = theme.divider;
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(cx - 10, statY + 4);
-            ctx.lineTo(cx - 10, statY + 42);
-            ctx.stroke();
+            drawHairlineV(ctx, cx, rowY + 2, rowY + 42, theme.divider, 1);
         }
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = `400 11px ${FONT_SANS}`;
-        ctx.fillText(col.label, cx, statY + 14);
+        const padLeft = idx === 0 ? 0 : 16;
+        ctx.fillStyle = theme.textSecondary;
+        ctx.font = `400 11.5px ${FONT_SANS}`;
+        ctx.fillText(col.label, cx + padLeft, rowY + 13);
 
         ctx.fillStyle = theme.textPrimary;
-        ctx.font = `600 20px ${FONT_SANS}`;
-        ctx.fillText(col.value, cx, statY + 40);
+        ctx.font = `600 22px ${FONT_SERIF}`;
+        ctx.fillText(col.value, cx + padLeft, rowY + 41);
     });
 
     if (section.branches.length > 0) {
         const listTop = y + section.baseHeight;
-        ctx.strokeStyle = theme.divider;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(x + 20, listTop + 0.5);
-        ctx.lineTo(x + w - 20, listTop + 0.5);
-        ctx.stroke();
-
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = `500 11px ${FONT_SANS}`;
-        ctx.fillText('主要分支档案（前 5 条）', x + 20, listTop + 20);
+        drawHairlineH(ctx, x, x + w, listTop, theme.frameBorder, 1);
 
         section.branches.forEach((br, idx) => {
-            const ry = listTop + 44 + idx * 26;
-            // Subtle dot
+            const ry = listTop + 22 + idx * 26;
+            const indexLabel = String(idx + 1).padStart(2, '0');
+
             ctx.fillStyle = theme.accent;
-            ctx.beginPath();
-            ctx.arc(x + 25, ry - 4, 2.5, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.font = `500 11px ${FONT_MONO}`;
+            ctx.fillText(indexLabel, x, ry);
+
+            ctx.fillStyle = theme.textPrimary;
+            ctx.font = `400 12.5px ${FONT_SANS}`;
+            ctx.fillText(br.name, x + 26, ry);
 
             ctx.fillStyle = theme.textSecondary;
-            ctx.font = `400 12px ${FONT_SANS}`;
-            ctx.fillText(br.name, x + 36, ry);
-
-            ctx.fillStyle = theme.textMuted;
-            ctx.font = `400 11.5px ${FONT_MONO}`;
+            ctx.font = `400 11px ${FONT_MONO}`;
             ctx.textAlign = 'right';
-            ctx.fillText(`净延伸 ${formatNumber(br.netDepth)} 层 · 总 ${formatNumber(br.totalFloors)} 层`, x + w - 20, ry);
+            ctx.fillText(`净延伸 ${formatNumber(br.netDepth)} 层 · 总 ${formatNumber(br.totalFloors)} 层`, x + w, ry);
             ctx.textAlign = 'left';
         });
     }
 }
 
 /**
- * Render a share payload onto a newly created 2x HTMLCanvasElement.
+ * Pick responsive serif numeral font size so huge numbers never overflow column width.
+ */
+function pickHeroNumFontSize(text, maxColW) {
+    const len = String(text || '').length;
+    if (len >= 9 || maxColW < 180) return 38;
+    if (len >= 7) return 44;
+    return 54;
+}
+
+/**
+ * Render an Editorial Dossier poster onto a 2x HTMLCanvasElement.
  * @param {object} payload
  * @param {string} [themeId='obsidian']
  * @param {HTMLImageElement|null} [avatarImage=null]
@@ -1273,14 +1550,21 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
     const canvas = document.createElement('canvas');
     const measureCtx = canvas.getContext('2d');
 
-    const measurers = {};
+    const hasAvatarImage = Boolean(
+        payload.options?.showAvatar &&
+            avatarImage &&
+            avatarImage.width > 0 &&
+            avatarImage.height > 0,
+    );
+
+    const measurers = { hasAvatarImage };
     if (measureCtx) {
-        measurers.measureTitle = (s) => {
-            measureCtx.font = `700 30px ${FONT_SANS}`;
+        measurers.measureTitle = (s, fontSize) => {
+            measureCtx.font = `600 ${fontSize}px ${FONT_SERIF}`;
             return measureCtx.measureText(s).width;
         };
         measurers.measureEpigraph = (s) => {
-            measureCtx.font = `400 14px ${FONT_SANS}`;
+            measureCtx.font = `400 18px ${FONT_SERIF}`;
             return measureCtx.measureText(s).width;
         };
     }
@@ -1292,114 +1576,123 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
     const ctx = canvas.getContext('2d');
     ctx.scale(POSTER_SCALE, POSTER_SCALE);
 
-    // Background
+    // 0. Pure Editorial Canvas + Procedural Film/Paper Grain
     ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, layout.width, layout.height);
 
-    // Subtle editorial outer frame
-    strokeRoundRect(ctx, 14.5, 14.5, layout.width - 29, layout.height - 29, 14, theme.divider, 1);
-
-    // 1. Masthead
-    const mh = layout.masthead;
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `600 10.5px ${FONT_MONO}`;
-    ctx.fillText(payload.eyebrow, PAD_X, mh.eyebrowY + 10);
-
-    ctx.textAlign = 'right';
-    ctx.fillText(payload.generatedDate, POSTER_WIDTH - PAD_X, mh.eyebrowY + 10);
-    ctx.textAlign = 'left';
-
-    // Thin eyebrow rule
-    ctx.strokeStyle = theme.divider;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(PAD_X, mh.eyebrowY + 18.5);
-    ctx.lineTo(POSTER_WIDTH - PAD_X, mh.eyebrowY + 18.5);
-    ctx.stroke();
-
-    // Avatar or geometric seal
-    drawAvatarOrSeal(
-        ctx,
-        PAD_X,
-        mh.headerRowY,
-        mh.avatarSize,
-        payload.title,
-        avatarImage,
-        payload.options.showAvatar,
-        theme,
-    );
-
-    // Character title & active span
-    const titleX = PAD_X + mh.avatarSize + mh.avatarGap;
-    ctx.fillStyle = theme.textPrimary;
-    ctx.font = `700 ${mh.titleFontSize}px ${FONT_SANS}`;
-    mh.titleLines.forEach((line, idx) => {
-        ctx.fillText(line, titleX, mh.headerRowY + 30 + idx * mh.titleLineHeight);
-    });
-
-    const spanY = mh.headerRowY + mh.titleLines.length * mh.titleLineHeight + 14;
-    const spanText =
-        payload.span.firstDate && payload.span.lastDate
-            ? `${payload.span.firstDate}  →  ${payload.span.lastDate}  ·  跨越 ${formatNumber(payload.span.spanDays)} 天 · 活跃 ${formatNumber(payload.span.activeDays)} 天`
-            : '尚无带日期活跃记录';
-    ctx.fillStyle = theme.textSecondary;
-    ctx.font = `400 12.5px ${FONT_SANS}`;
-    ctx.fillText(spanText, titleX, spanY);
-
-    if (payload.subtitle) {
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = `400 12px ${FONT_SANS}`;
-        ctx.fillText(payload.subtitle, titleX, spanY + 20);
-    }
-
-    // Optional epigraph quote block
-    if (mh.epigraphBox) {
-        const eb = mh.epigraphBox;
-        fillRoundRect(ctx, PAD_X, eb.y, CONTENT_W, eb.height, 8, theme.cardBg);
-        fillRoundRect(ctx, PAD_X, eb.y + 8, 3, eb.height - 16, 1.5, theme.quoteBar);
-
-        ctx.fillStyle = theme.textSecondary;
-        ctx.font = `400 14px ${FONT_SANS}`;
-        eb.lines.forEach((line, idx) => {
-            ctx.fillText(line, PAD_X + 16, eb.y + 21 + idx * eb.lineHeight);
-        });
-    }
-
-    // 2. Persona Tags
-    if (layout.tagsSection) {
-        let tx = PAD_X;
-        const ty = layout.tagsSection.y;
-        ctx.font = `500 12px ${FONT_SANS}`;
-        for (const tag of layout.tagsSection.tags) {
-            const tw = ctx.measureText(tag).width;
-            const pillW = Math.ceil(tw + 24);
-            const pillH = 28;
-            fillRoundRect(ctx, tx, ty, pillW, pillH, 14, theme.tagBg);
-            strokeRoundRect(ctx, tx + 0.5, ty + 0.5, pillW - 1, pillH - 1, 14, theme.tagBorder, 1);
-
-            // Subtle accent dot inside pill
-            ctx.fillStyle = theme.accent;
-            ctx.beginPath();
-            ctx.arc(tx + 11, ty + pillH / 2, 2.5, 0, Math.PI * 2);
-            ctx.fill();
-
-            ctx.fillStyle = theme.tagText;
-            ctx.fillText(tag, tx + 19, ty + 18.5);
-            tx += pillW + 9;
+    const grainTile = getGrainTile(Boolean(theme.grainLight));
+    if (grainTile && typeof ctx.createPattern === 'function') {
+        const pattern = ctx.createPattern(grainTile, 'repeat');
+        if (pattern) {
+            ctx.fillStyle = pattern;
+            ctx.fillRect(0, 0, layout.width, layout.height);
         }
     }
 
-    // 3. Core 2x2 Metrics Matrix
+    // Whisper-thin editorial outer page border
+    ctx.strokeStyle = theme.frameBorder;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(18.5, 18.5, layout.width - 37, layout.height - 37);
+
+    // 1. Masthead (Book Cover / Archival Title Page)
+    const mh = layout.masthead;
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `500 10.5px ${FONT_MONO}`;
+    ctx.fillText(payload.eyebrow, PAD_X, mh.eyebrowY + 9);
+
+    ctx.textAlign = 'right';
+    ctx.fillText(payload.generatedDateDotted || payload.generatedDate, POSTER_WIDTH - PAD_X, mh.eyebrowY + 9);
+    ctx.textAlign = 'left';
+
+    // Top double hairline rule
+    drawDoubleRule(ctx, PAD_X, POSTER_WIDTH - PAD_X, mh.doubleRuleY, theme.dividerStrong, theme.divider, false);
+
+    // Right side: Portrait (when enabled & loaded) OR restrained Chinese serif square seal (no scanner brackets!)
+    if (hasAvatarImage) {
+        drawEditorialPortrait(
+            ctx,
+            POSTER_WIDTH - PAD_X - mh.portraitSize,
+            mh.headerRowY + 4,
+            mh.portraitSize,
+            avatarImage,
+            theme,
+        );
+    } else {
+        drawEditorialSeal(
+            ctx,
+            POSTER_WIDTH - PAD_X - mh.sealSize,
+            mh.headerRowY + 6,
+            mh.sealSize,
+            payload.title,
+            theme,
+        );
+    }
+
+    // Left side: Large Serif Title
+    ctx.fillStyle = theme.textPrimary;
+    ctx.font = `600 ${mh.titleFontSize}px ${FONT_SERIF}`;
+    mh.titleLines.forEach((line, idx) => {
+        ctx.fillText(line, PAD_X, mh.headerRowY + mh.titleFontSize * 0.92 + idx * mh.titleLineHeight);
+    });
+
+    // Active span in monospace
+    const spanY = mh.headerRowY + mh.titleLines.length * mh.titleLineHeight + 16;
+    const spanText =
+        payload.span.firstDate && payload.span.lastDate
+            ? `${toDottedDate(payload.span.firstDate)} — ${toDottedDate(payload.span.lastDate)}  ·  ${formatNumber(payload.span.spanDays)} DAYS  ·  ${formatNumber(payload.span.activeDays)} ACTIVE`
+            : 'NO DATED ACTIVITY RECORDED';
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 11.5px ${FONT_MONO}`;
+    ctx.fillText(spanText, PAD_X, spanY);
+
+    if (payload.subtitle) {
+        ctx.fillStyle = theme.textMuted;
+        ctx.font = `400 11px ${FONT_MONO}`;
+        ctx.fillText(payload.subtitle, PAD_X, spanY + 20);
+    }
+
+    // Persona tags as a restrained slash-separated typographic index line (zero capsules!)
+    if (layout.tagsSection) {
+        const indexLine = layout.tagsSection.tags.join('   /   ');
+        ctx.fillStyle = theme.textSecondary;
+        ctx.font = `400 12.5px ${FONT_SANS}`;
+        ctx.fillText(indexLine, PAD_X, layout.tagsSection.y + 15);
+    }
+
+    // Open-air Serif Epigraph Quote (zero gray card background!)
+    if (mh.epigraphBox) {
+        const eb = mh.epigraphBox;
+        // Delicate accent vertical bar on left
+        ctx.fillStyle = theme.quoteBar;
+        ctx.fillRect(PAD_X, eb.y + 4, 2, eb.height - 10);
+
+        // Faint serif opening quotation mark accent
+        ctx.fillStyle = theme.accentSoft;
+        ctx.font = `600 32px ${FONT_SERIF}`;
+        ctx.fillText('“', PAD_X + 10, eb.y + 22);
+
+        ctx.fillStyle = theme.textPrimary;
+        ctx.font = `400 ${eb.fontSize}px ${FONT_SERIF}`;
+        eb.lines.forEach((line, idx) => {
+            ctx.fillText(line, PAD_X + 20, eb.y + 22 + idx * eb.lineHeight);
+        });
+    }
+
+    // 2. Hero Typographic Band (Borderless 3-column big serif metrics + mix bar + 4-column highlights)
     const ms = layout.metricsSection;
     const m = payload.metrics;
-    const metricCards = [
+
+    // Band top hairline
+    drawHairlineH(ctx, PAD_X, POSTER_WIDTH - PAD_X, ms.y, theme.dividerStrong, 1);
+
+    const heroCols = [
         {
-            label: '真实生成轮次 (AI)',
+            label: '真实生成 (AI)',
             value: formatNumber(m.totalGenerations),
             accent: true,
         },
         {
-            label: '用户发言轮次',
+            label: '用户发言',
             value: formatNumber(m.userTurns),
             accent: false,
         },
@@ -1408,37 +1701,52 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
             value: m.effectiveFloors !== null ? formatNumber(m.effectiveFloors) : '—',
             accent: false,
         },
-        {
-            label: '平均重 Roll 率',
-            value: m.rerollRate !== null ? `${m.rerollRate.toFixed(2)}x` : '—',
-            accent: false,
-        },
     ];
 
-    metricCards.forEach((card, idx) => {
-        const col = idx % 2;
-        const row = Math.floor(idx / 2);
-        const cx = PAD_X + col * (ms.cardW + ms.gap);
-        const cy = ms.y + row * (ms.cardH + ms.gap);
-        drawCard(ctx, cx, cy, ms.cardW, ms.cardH, 10, theme);
+    heroCols.forEach((col, idx) => {
+        const cx = PAD_X + idx * ms.colW;
+        if (idx > 0) {
+            drawHairlineV(ctx, cx, ms.numbersY + 2, ms.numbersY + 78, theme.divider, 1);
+        }
+        const padLeft = idx === 0 ? 0 : 20;
 
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = `500 12px ${FONT_SANS}`;
-        ctx.fillText(card.label, cx + 20, cy + 28);
+        ctx.fillStyle = theme.textSecondary;
+        ctx.font = `400 12px ${FONT_SANS}`;
+        ctx.fillText(col.label, cx + padLeft, ms.numbersY + 14);
 
-        ctx.fillStyle = card.accent ? theme.accent : theme.textPrimary;
-        ctx.font = `700 32px ${FONT_SANS}`;
-        ctx.fillText(card.value, cx + 20, cy + 70);
+        const numSize = pickHeroNumFontSize(col.value, ms.colW - padLeft - 8);
+        ctx.fillStyle = col.accent ? theme.accent : theme.textPrimary;
+        ctx.font = `600 ${numSize}px ${FONT_SERIF}`;
+        ctx.fillText(col.value, cx + padLeft, ms.numbersY + 72);
     });
 
-    // Breakdown line
-    const breakdownText = `正常 ${formatNumber(m.normal)}  ·  Swipe ${formatNumber(m.swipe)}  ·  刷新 ${formatNumber(m.regenerate)}  ·  续写 ${formatNumber(m.continue)}${m.hasManualAdjust ? '  ·  含手动校准' : ''}`;
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `400 11.5px ${FONT_MONO}`;
-    ctx.fillText(breakdownText, PAD_X + 4, ms.breakdownY + 14);
+    // Composition ratio micro-bar + mono breakdown line
+    const totalMix = m.normal + m.swipe + m.regenerate + m.continue;
+    const barY = ms.breakdownY + 4;
+    if (totalMix > 0) {
+        const segs = [m.normal, m.swipe, m.regenerate, m.continue];
+        let bx = PAD_X;
+        segs.forEach((val, idx) => {
+            if (val <= 0) return;
+            const sw = Math.max(2, (val / totalMix) * CONTENT_W);
+            ctx.fillStyle = theme.mixColors[idx] || theme.accent;
+            ctx.fillRect(bx, barY, Math.min(sw, PAD_X + CONTENT_W - bx), 2.5);
+            bx += sw + 1.5;
+        });
+    } else {
+        drawHairlineH(ctx, PAD_X, POSTER_WIDTH - PAD_X, barY + 1, theme.divider, 1);
+    }
 
-    // 4. Highlights Bar (4 compact cells)
+    const rerollText = m.rerollRate !== null ? `${m.rerollRate.toFixed(2)}x` : '—';
+    const breakdownText = `正常 ${formatNumber(m.normal)}  ·  Swipe ${formatNumber(m.swipe)}  ·  刷新 ${formatNumber(m.regenerate)}  ·  续写 ${formatNumber(m.continue)}  ·  重 Roll ${rerollText}${m.hasManualAdjust ? '  ·  已校准' : ''}`;
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 11px ${FONT_MONO}`;
+    ctx.fillText(breakdownText, PAD_X, ms.breakdownY + 26);
+
+    // Light separator between hero numbers & highlights
     const hs = layout.highlightsSection;
+    drawHairlineH(ctx, PAD_X, POSTER_WIDTH - PAD_X, hs.y - 6, theme.divider, 1);
+
     const hl = payload.highlights;
     const highlightItems = [
         { label: '单日最高', value: hl.peakDayValue, sub: hl.peakDaySub },
@@ -1448,55 +1756,59 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
     ];
 
     highlightItems.forEach((item, idx) => {
-        const cx = PAD_X + idx * (hs.cardW + hs.gap);
-        const cy = hs.y;
-        drawCard(ctx, cx, cy, hs.cardW, hs.cardH, 9, theme);
+        const cx = PAD_X + idx * hs.colW;
+        if (idx > 0) {
+            drawHairlineV(ctx, cx, hs.y + 8, hs.y + 62, theme.divider, 1);
+        }
+        const padLeft = idx === 0 ? 0 : 14;
 
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = `500 10.5px ${FONT_SANS}`;
-        ctx.fillText(item.label, cx + 13, cy + 23);
+        ctx.fillStyle = theme.textSecondary;
+        ctx.font = `400 11.5px ${FONT_SANS}`;
+        ctx.fillText(item.label, cx + padLeft, hs.y + 20);
 
         ctx.fillStyle = theme.textPrimary;
-        ctx.font = `600 15.5px ${FONT_SANS}`;
-        ctx.fillText(truncateText(item.value, 13), cx + 13, cy + 48);
+        ctx.font = `600 17px ${FONT_SERIF}`;
+        ctx.fillText(truncateText(item.value, 14), cx + padLeft, hs.y + 44);
 
         ctx.fillStyle = theme.textMuted;
-        ctx.font = `400 10.5px ${FONT_SANS}`;
-        ctx.fillText(truncateText(item.sub, 18), cx + 13, cy + 68);
+        ctx.font = `400 10.5px ${FONT_MONO}`;
+        ctx.fillText(truncateText(item.sub, 18), cx + padLeft, hs.y + 62);
     });
 
-    // 5. Charts
+    // 3. Adaptive Activity Heatmap
     if (layout.heatmapSection) {
-        drawHeatmapCard(ctx, layout.heatmapSection, payload.charts.heatmap, theme);
+        drawEditorialHeatmap(ctx, layout.heatmapSection, payload.charts.heatmap, theme);
     }
+
+    // 4. 24-Hour Architectural Rhythm
     if (layout.hourlySection) {
-        drawHourlyCard(ctx, layout.hourlySection, payload.charts.hourly, theme);
+        drawEditorialHourly(ctx, layout.hourlySection, payload.charts.hourly, theme);
     }
 
-    // 6. Branches Worldline Summary
+    // 5. Worldline Brief
     if (layout.branchesSection) {
-        drawBranchesCard(ctx, layout.branchesSection, payload.branchInfo, theme);
+        drawEditorialBranches(ctx, layout.branchesSection, payload.branchInfo, theme);
     }
 
-    // 7. Footer
+    // 6. Editorial Footer (double hairline rule + catalog colophon)
     const ft = layout.footerSection;
-    ctx.strokeStyle = theme.divider;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(PAD_X, ft.y + 0.5);
-    ctx.lineTo(POSTER_WIDTH - PAD_X, ft.y + 0.5);
-    ctx.stroke();
+    drawDoubleRule(ctx, PAD_X, POSTER_WIDTH - PAD_X, ft.y, theme.dividerStrong, theme.divider, true);
 
-    ctx.fillStyle = theme.textMuted;
-    ctx.font = `400 11px ${FONT_MONO}`;
-    ctx.fillText('Generated locally by st-ledger · Zero cloud upload', PAD_X, ft.y + 24);
+    ctx.fillStyle = theme.textSecondary;
+    ctx.font = `400 10.5px ${FONT_MONO}`;
+    ctx.fillText('ST-LEDGER · LOCAL ARCHIVE · ZERO CLOUD', PAD_X, ft.y + 24);
 
     ctx.textAlign = 'right';
-    ctx.fillText(theme.subtitle, POSTER_WIDTH - PAD_X, ft.y + 24);
+    ctx.fillText(`${theme.subtitle} · ${payload.generatedYear || ''}`, POSTER_WIDTH - PAD_X, ft.y + 24);
     ctx.textAlign = 'left';
 
     return { canvas, layout };
 }
+
+/**
+ * Compatibility alias for renderPosterToCanvas.
+ */
+export const renderSharePoster = renderPosterToCanvas;
 
 /**
  * Sanitize a character title for safe cross-platform PNG download filename.

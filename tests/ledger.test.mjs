@@ -26,6 +26,9 @@ import {
     computePosterLayout,
     derivePersonaTags,
     getPosterTheme,
+    renderSharePoster,
+    scaleHourlyValue,
+    selectAdaptiveHeatmapWindow,
     wrapTextLines,
 } from '../src/share.js';
 import {
@@ -1035,4 +1038,87 @@ test('14. Share poster themes palette completeness & dynamic computePosterLayout
     assert.ok(wrapped.length >= 2);
     assert.ok(wrapped.every((line) => line.length > 0));
 });
+
+test('15. Editorial v0.2.4: adaptive heatmap window (12-14w vs 26w), nonlinear 24h scaling, generous margins & palettes', () => {
+    const nowMs = new Date(2026, 11, 26, 14, 0, 0).getTime();
+
+    // 1. Editorial palettes (no mint green) & compatibility export alias
+    assert.equal(typeof renderSharePoster, 'function');
+    assert.equal(POSTER_THEMES.obsidian.bg, '#111112');
+    assert.equal(POSTER_THEMES.obsidian.accent, '#C4A982');
+    assert.equal(POSTER_THEMES.parchment.bg, '#EAE2E2');
+    assert.equal(POSTER_THEMES.slate.bg, '#131820');
+    assert.equal(POSTER_THEMES.slate.accent, '#8EA7C2');
+
+    // 2. Concise history (<= 12 weeks) auto-zooms to 12-14 weeks with enlarged cells & aligned activeDays
+    const shortStore = {
+        characters: {
+            'Short.png': {
+                avatar: 'Short.png',
+                name: 'ShortSpan',
+                live: { normal: 6, swipe: 2, regenerate: 0, continue: 0, userTurns: 6, lastActiveAt: nowMs },
+                daily: {
+                    '2026-12-01': { userTurns: 2, normal: 2, swipe: 1, regenerate: 0, continue: 0, hours: { '22': 5 }, aiHours: { '22': 3 }, userHours: { '22': 2 } },
+                    '2026-12-15': { userTurns: 2, normal: 2, swipe: 1, regenerate: 0, continue: 0, hours: { '22': 5 }, aiHours: { '22': 3 }, userHours: { '22': 2 } },
+                    '2026-12-25': { userTurns: 2, normal: 2, swipe: 0, regenerate: 0, continue: 0, hours: { '23': 4 }, aiHours: { '23': 2 }, userHours: { '23': 2 } },
+                },
+                scannedDaily: {},
+                scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+                scannedSummary: { lastScannedAt: 0 },
+                sessions: [],
+                scannedSessions: [],
+            },
+        },
+    };
+    const shortPayload = buildSharePayload('Short.png', { store: shortStore, nowMs });
+    assert.equal(shortPayload.charts.heatmap.isCompactWindow, true);
+    assert.ok(shortPayload.charts.heatmap.weeks >= 12 && shortPayload.charts.heatmap.weeks <= 14);
+    assert.equal(shortPayload.charts.heatmap.windowActiveDays, shortPayload.span.activeDays);
+    assert.equal(shortPayload.charts.heatmap.totalActiveDays, 3);
+
+    const shortLayout = computePosterLayout(shortPayload, { hasAvatarImage: false });
+    assert.ok(shortLayout.padX >= 56, 'Editorial layout must maintain >= 56px horizontal margins');
+    assert.ok(shortLayout.heatmapSection.cellSize >= 24, 'Compact window must render enlarged cells');
+    assert.equal(shortLayout.masthead.showPortrait, false);
+
+    // 3. Long history (> 12 weeks) keeps full 26-week panorama
+    const longStore = {
+        characters: {
+            'Long.png': {
+                avatar: 'Long.png',
+                name: 'LongSpan',
+                live: { normal: 4, swipe: 0, regenerate: 0, continue: 0, userTurns: 4, lastActiveAt: nowMs },
+                daily: {
+                    '2026-08-01': { userTurns: 2, normal: 2, swipe: 0, regenerate: 0, continue: 0, hours: { '14': 4 }, aiHours: { '14': 2 }, userHours: { '14': 2 } },
+                    '2026-12-25': { userTurns: 2, normal: 2, swipe: 0, regenerate: 0, continue: 0, hours: { '20': 4 }, aiHours: { '20': 2 }, userHours: { '20': 2 } },
+                },
+                scannedDaily: {},
+                scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+                scannedSummary: { lastScannedAt: 0 },
+                sessions: [],
+                scannedSessions: [],
+            },
+        },
+    };
+    const longPayload = buildSharePayload('Long.png', { store: longStore, nowMs });
+    assert.equal(longPayload.charts.heatmap.isCompactWindow, false);
+    assert.equal(longPayload.charts.heatmap.weeks, 26);
+    assert.equal(longPayload.charts.heatmap.windowActiveDays, 2);
+
+    const longLayout = computePosterLayout(longPayload, { hasAvatarImage: true });
+    assert.equal(longLayout.masthead.showPortrait, true);
+    assert.ok(longLayout.heatmapSection.cellSize < shortLayout.heatmapSection.cellSize);
+
+    // 4. Adaptive heatmap helper handles empty columns cleanly
+    const emptyHm = selectAdaptiveHeatmapWindow({ columns: [] }, { firstDate: null, lastDate: null, spanDays: 0, activeDays: 0 }, nowMs);
+    assert.equal(emptyHm.weeks, 12);
+    assert.equal(emptyHm.isCompactWindow, true);
+
+    // 5. Nonlinear 24h scaling lifts low non-zero hours so a single huge peak never crushes them
+    assert.equal(scaleHourlyValue(0, 200), 0);
+    assert.equal(scaleHourlyValue(200, 200), 1);
+    const smallScaled = scaleHourlyValue(5, 200);
+    assert.ok(smallScaled > 0.1 && smallScaled < 0.2, `Expected gentle nonlinear boost (got ${smallScaled})`);
+});
+
 
