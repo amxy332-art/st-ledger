@@ -47,15 +47,6 @@
     --st-ledger-bar-fill: rgba(196, 169, 130, 0.42);
     --st-ledger-bar-hover: rgba(196, 169, 130, 0.72);
     --st-ledger-bar-peak: #C4A982;
-    --st-ledger-rank-1-bg: rgba(196, 169, 130, 0.18);
-    --st-ledger-rank-1-border: rgba(196, 169, 130, 0.42);
-    --st-ledger-rank-1-ink: #E4CFAF;
-    --st-ledger-rank-2-bg: rgba(180, 175, 168, 0.14);
-    --st-ledger-rank-2-border: rgba(180, 175, 168, 0.32);
-    --st-ledger-rank-2-ink: #D5D0C8;
-    --st-ledger-rank-3-bg: rgba(176, 136, 108, 0.16);
-    --st-ledger-rank-3-border: rgba(176, 136, 108, 0.36);
-    --st-ledger-rank-3-ink: #DFBDA6;
     --st-ledger-scroll-thumb: rgba(237, 233, 225, 0.18);
 }
 
@@ -96,15 +87,6 @@
     --st-ledger-bar-fill: rgba(143, 106, 108, 0.46);
     --st-ledger-bar-hover: rgba(143, 106, 108, 0.74);
     --st-ledger-bar-peak: #8F6A6C;
-    --st-ledger-rank-1-bg: rgba(143, 106, 108, 0.16);
-    --st-ledger-rank-1-border: rgba(143, 106, 108, 0.40);
-    --st-ledger-rank-1-ink: #684447;
-    --st-ledger-rank-2-bg: rgba(90, 80, 82, 0.11);
-    --st-ledger-rank-2-border: rgba(90, 80, 82, 0.28);
-    --st-ledger-rank-2-ink: #473E40;
-    --st-ledger-rank-3-bg: rgba(136, 98, 78, 0.13);
-    --st-ledger-rank-3-border: rgba(136, 98, 78, 0.34);
-    --st-ledger-rank-3-ink: #694837;
     --st-ledger-scroll-thumb: rgba(35, 31, 32, 0.20);
 }
 
@@ -145,15 +127,6 @@
     --st-ledger-bar-fill: rgba(142, 167, 194, 0.42);
     --st-ledger-bar-hover: rgba(142, 167, 194, 0.72);
     --st-ledger-bar-peak: #8EA7C2;
-    --st-ledger-rank-1-bg: rgba(142, 167, 194, 0.18);
-    --st-ledger-rank-1-border: rgba(142, 167, 194, 0.42);
-    --st-ledger-rank-1-ink: #C8DBEE;
-    --st-ledger-rank-2-bg: rgba(169, 183, 201, 0.14);
-    --st-ledger-rank-2-border: rgba(169, 183, 201, 0.32);
-    --st-ledger-rank-2-ink: #CFD9E6;
-    --st-ledger-rank-3-bg: rgba(176, 142, 118, 0.16);
-    --st-ledger-rank-3-border: rgba(176, 142, 118, 0.36);
-    --st-ledger-rank-3-ink: #DFC3AE;
     --st-ledger-scroll-thumb: rgba(226, 232, 240, 0.18);
 }
 
@@ -1426,21 +1399,24 @@
 }
 
 .st-ledger-rank-1 {
-    background: var(--st-ledger-rank-1-bg);
-    border: 1px solid var(--st-ledger-rank-1-border);
-    color: var(--st-ledger-rank-1-ink);
+    background: var(--st-ledger-accent-soft);
+    border: 1px solid var(--st-ledger-accent-border);
+    color: var(--st-ledger-accent-text, var(--st-ledger-accent-ink));
+    font-weight: 700;
 }
 
 .st-ledger-rank-2 {
-    background: var(--st-ledger-rank-2-bg);
-    border: 1px solid var(--st-ledger-rank-2-border);
-    color: var(--st-ledger-rank-2-ink);
+    background: transparent;
+    border: 1px solid var(--st-ledger-border-strong);
+    color: var(--st-ledger-text, var(--st-ledger-ink));
+    font-weight: 600;
 }
 
 .st-ledger-rank-3 {
-    background: var(--st-ledger-rank-3-bg);
-    border: 1px solid var(--st-ledger-rank-3-border);
-    color: var(--st-ledger-rank-3-ink);
+    background: transparent;
+    border: 1px solid var(--st-ledger-border);
+    color: var(--st-ledger-text-muted, var(--st-ledger-ink-muted));
+    font-weight: 500;
 }
 
 .st-ledger-char-link {
