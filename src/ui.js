@@ -40,12 +40,15 @@ import {
     updateSettings,
 } from './storage.js';
 import {
+    deriveAdaptiveThemeTokens,
     escapeHtml,
     formatDateTime,
     formatDuration,
     formatNumber,
     formatRelativeTime,
+    getRelativeLuminance,
     getSTContext,
+    parseCssColor,
     toLocalDateKey,
 } from './utils.js';
 
@@ -90,66 +93,41 @@ let uiListenersBound = false;
 let drawerMounted = false;
 let chatChangedBound = false;
 
+let settingsUpdatedBound = false;
+let appliedInlineTokenKeys = [];
+
 const UI_THEME_CYCLE = [
-    { id: 'auto', label: '自动', title: '跟随酒馆明暗主题自动切换' },
+    { id: 'auto', label: '随酒馆', title: '实时提取当前酒馆主题原配色' },
     { id: 'parchment', label: '纸本', title: '浅色纸本档案主题' },
     { id: 'obsidian', label: '墨夜', title: '深色墨夜刊物主题' },
     { id: 'slate', label: '雾蓝', title: '深色雾蓝图录主题' },
 ];
 
 /**
- * Parse a CSS hex or rgb()/rgba() color string into [r, g, b] in 0..255.
- * @param {string} raw
- * @returns {[number, number, number] | null}
+ * Extract SillyTavern's raw computed theme variables from the live DOM.
+ * @returns {{ blurTint: string, chatTint: string, bodyColor: string, emColor: string, quoteColor: string, borderColor: string, pageBg: string }}
  */
-function parseCssRgb(raw) {
-    if (typeof raw !== 'string') return null;
-    const str = raw.trim().toLowerCase();
-    if (!str) return null;
-
-    const hexMatch = str.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
-    if (hexMatch) {
-        const hex = hexMatch[1];
-        if (hex.length === 3 || hex.length === 4) {
-            return [
-                parseInt(hex[0] + hex[0], 16),
-                parseInt(hex[1] + hex[1], 16),
-                parseInt(hex[2] + hex[2], 16),
-            ];
-        }
-        return [
-            parseInt(hex.slice(0, 2), 16),
-            parseInt(hex.slice(2, 4), 16),
-            parseInt(hex.slice(4, 6), 16),
-        ];
+export function extractTavernRawPalette() {
+    if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+        return {};
     }
+    try {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const bodyStyle = document.body ? getComputedStyle(document.body) : null;
+        const readVar = (name) => rootStyle.getPropertyValue(name).trim();
 
-    const rgbMatch = str.match(
-        /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)/,
-    );
-    if (rgbMatch) {
-        return [
-            Math.min(255, Math.max(0, Number(rgbMatch[1]))),
-            Math.min(255, Math.max(0, Number(rgbMatch[2]))),
-            Math.min(255, Math.max(0, Number(rgbMatch[3]))),
-        ];
+        return {
+            blurTint: readVar('--SmartThemeBlurTintColor'),
+            chatTint: readVar('--SmartThemeChatTintColor'),
+            bodyColor: readVar('--SmartThemeBodyColor') || bodyStyle?.color || '',
+            emColor: readVar('--SmartThemeEmColor'),
+            quoteColor: readVar('--SmartThemeQuoteColor'),
+            borderColor: readVar('--SmartThemeBorderColor'),
+            pageBg: bodyStyle?.backgroundColor || '',
+        };
+    } catch {
+        return {};
     }
-
-    return null;
-}
-
-/**
- * Compute WCAG 2.x relative luminance (0..1) from sRGB 0..255 channels.
- * @param {number} r
- * @param {number} g
- * @param {number} b
- */
-function relativeLuminance(r, g, b) {
-    const toLinear = (c) => {
-        const s = c / 255;
-        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-    };
-    return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
 }
 
 /**
@@ -161,25 +139,15 @@ function relativeLuminance(r, g, b) {
  * @returns {'light' | 'dark'}
  */
 export function detectTavernColorScheme(colorOverride) {
-    let rgb = colorOverride !== undefined ? parseCssRgb(colorOverride) : null;
+    let rgb = colorOverride !== undefined ? parseCssColor(colorOverride) : null;
 
     if (!rgb && typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
-        try {
-            const rootStyle = getComputedStyle(document.documentElement);
-            const varColor = rootStyle.getPropertyValue('--SmartThemeBodyColor').trim();
-            rgb = parseCssRgb(varColor);
-
-            if (!rgb && document.body) {
-                const bodyColor = getComputedStyle(document.body).color;
-                rgb = parseCssRgb(bodyColor);
-            }
-        } catch {
-            rgb = null;
-        }
+        const raw = extractTavernRawPalette();
+        rgb = parseCssColor(raw.bodyColor);
     }
 
     if (!rgb) return 'dark';
-    const lum = relativeLuminance(rgb[0], rgb[1], rgb[2]);
+    const lum = getRelativeLuminance(rgb);
     return lum < 0.45 ? 'light' : 'dark';
 }
 
@@ -199,23 +167,48 @@ export function resolveEffectiveUiTheme(preference, colorOverride) {
     return detectTavernColorScheme(colorOverride) === 'light' ? 'parchment' : 'obsidian';
 }
 
+function clearInlineThemeTokens(el) {
+    if (!el || !el.style) return;
+    for (const key of appliedInlineTokenKeys) {
+        el.style.removeProperty(key);
+    }
+}
+
+function applyInlineThemeTokens(el, tokens) {
+    if (!el || !el.style || !tokens) return;
+    for (const [key, value] of Object.entries(tokens)) {
+        el.style.setProperty(key, value);
+    }
+}
+
 /**
- * Apply the resolved data-st-ledger-theme attribute to drawer and modal containers
- * and refresh the header theme switcher button label.
+ * Apply the active UI theme to drawer and modal containers:
+ * - 'auto': extract live SillyTavern palette, derive opaque semantic tokens,
+ *   set data-st-ledger-theme="tavern" and write inline CSS variables.
+ * - 'parchment' | 'obsidian' | 'slate': clear inline overrides and let style.css preset take over.
  */
 function applyUiTheme() {
     if (typeof document === 'undefined') return;
     const pref = getSettings().uiTheme || 'auto';
-    const effective = resolveEffectiveUiTheme(pref);
+    const targets = [
+        document.getElementById(DRAWER_ID),
+        document.querySelector(`#${MODAL_ID} .st-ledger-modal`),
+    ].filter(Boolean);
 
-    const drawer = document.getElementById(DRAWER_ID);
-    if (drawer) {
-        drawer.setAttribute('data-st-ledger-theme', effective);
-    }
-
-    const modal = document.querySelector(`#${MODAL_ID} .st-ledger-modal`);
-    if (modal) {
-        modal.setAttribute('data-st-ledger-theme', effective);
+    if (pref === 'auto') {
+        const rawPalette = extractTavernRawPalette();
+        const derived = deriveAdaptiveThemeTokens(rawPalette);
+        appliedInlineTokenKeys = Object.keys(derived.tokens);
+        for (const el of targets) {
+            el.setAttribute('data-st-ledger-theme', 'tavern');
+            applyInlineThemeTokens(el, derived.tokens);
+        }
+    } else {
+        const preset = resolveEffectiveUiTheme(pref);
+        for (const el of targets) {
+            clearInlineThemeTokens(el);
+            el.setAttribute('data-st-ledger-theme', preset);
+        }
     }
 
     const themeBtn = document.getElementById('st-ledger-theme-btn');
@@ -225,7 +218,7 @@ function applyUiTheme() {
         if (labelEl) {
             labelEl.textContent = meta.label;
         }
-        themeBtn.setAttribute('title', `面板主题：${meta.label}（点击切换 自动 / 纸本 / 墨夜 / 雾蓝）`);
+        themeBtn.setAttribute('title', `面板主题：${meta.label}（点击切换 随酒馆 / 纸本 / 墨夜 / 雾蓝）`);
     }
 }
 
@@ -245,17 +238,25 @@ export function initUI() {
         drawerMounted = mountDrawerEntry();
     }
 
-    if (!chatChangedBound) {
-        const context = getSTContext();
-        if (context?.eventSource && context?.event_types?.CHAT_CHANGED) {
-            context.eventSource.on(context.event_types.CHAT_CHANGED, () => {
-                syncContextCharacterSelection();
-                if (state.isOpen && (state.activeTab === 'time' || state.activeTab === 'branches')) {
-                    renderModalBody();
-                }
-            });
-            chatChangedBound = true;
-        }
+    const context = getSTContext();
+
+    if (!chatChangedBound && context?.eventSource && context?.event_types?.CHAT_CHANGED) {
+        context.eventSource.on(context.event_types.CHAT_CHANGED, () => {
+            syncContextCharacterSelection();
+            if (state.isOpen && (state.activeTab === 'time' || state.activeTab === 'branches')) {
+                renderModalBody();
+            }
+        });
+        chatChangedBound = true;
+    }
+
+    if (!settingsUpdatedBound && context?.eventSource && context?.event_types?.SETTINGS_UPDATED) {
+        context.eventSource.on(context.event_types.SETTINGS_UPDATED, () => {
+            if ((getSettings().uiTheme || 'auto') === 'auto') {
+                setTimeout(() => applyUiTheme(), 0);
+            }
+        });
+        settingsUpdatedBound = true;
     }
 
     if (!uiListenersBound) {
@@ -488,7 +489,7 @@ function ensureModalShell() {
                         type="button"
                         class="st-ledger-theme-btn"
                         id="st-ledger-theme-btn"
-                        title="面板主题：${escapeHtml(themeMeta.label)}（点击切换 自动 / 纸本 / 墨夜 / 雾蓝）"
+                        title="面板主题：${escapeHtml(themeMeta.label)}（点击切换 随酒馆 / 纸本 / 墨夜 / 雾蓝）"
                         aria-label="切换面板主题"
                     >
                         <span class="st-ledger-theme-btn-dot"></span>
@@ -742,20 +743,20 @@ function renderPickerHtml(cfg) {
                                              .map((opt) => {
                                                  const selected = opt.value === value;
                                                  return `
-                                                     <button
-                                                         type="button"
+                                                     <div
                                                          class="st-ledger-picker-option ${selected ? 'st-ledger-picker-option-selected' : ''} ${opt.pinned ? 'st-ledger-picker-option-pinned' : ''}"
                                                          data-picker-option="${escapeHtml(id)}"
                                                          data-picker-value="${escapeHtml(opt.value)}"
                                                          role="option"
+                                                         tabindex="0"
                                                          aria-selected="${selected ? 'true' : 'false'}"
                                                      >
-                                                         <span class="st-ledger-picker-option-text">
-                                                             <span>${escapeHtml(opt.label)}</span>
+                                                         <span class="st-ledger-picker-option-main">
+                                                             <span class="st-ledger-picker-option-label">${escapeHtml(opt.label)}</span>
                                                              ${opt.sub ? `<span class="st-ledger-picker-option-sub">${escapeHtml(opt.sub)}</span>` : ''}
                                                          </span>
                                                          <span class="st-ledger-picker-check">${selected ? '✓' : ''}</span>
-                                                     </button>
+                                                     </div>
                                                  `;
                                              })
                                              .join('')
@@ -788,7 +789,12 @@ function bindPickerEvents(container, id, onSelect) {
             state.pickerSearch = '';
         }
         renderModalBody();
-        if (state.openPickerId === id) {
+        // Auto-focus search only on desktop fine-pointer devices so mobile keyboards don't cover options
+        const isDesktopFinePointer =
+            typeof window !== 'undefined' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(pointer: fine)').matches;
+        if (state.openPickerId === id && isDesktopFinePointer) {
             const searchEl = document.querySelector(`[data-picker-search="${id}"]`);
             if (searchEl) searchEl.focus();
         }
@@ -808,13 +814,24 @@ function bindPickerEvents(container, id, onSelect) {
         });
     }
 
-    pickerEl.querySelectorAll(`[data-picker-option="${id}"]`).forEach((optBtn) => {
-        optBtn.addEventListener('click', (e) => {
+    const commitOption = (optEl) => {
+        const val = optEl.getAttribute('data-picker-value');
+        state.openPickerId = null;
+        state.pickerSearch = '';
+        onSelect(val ?? '');
+    };
+
+    pickerEl.querySelectorAll(`[data-picker-option="${id}"]`).forEach((optEl) => {
+        optEl.addEventListener('click', (e) => {
             e.stopPropagation();
-            const val = optBtn.getAttribute('data-picker-value');
-            state.openPickerId = null;
-            state.pickerSearch = '';
-            onSelect(val ?? '');
+            commitOption(optEl);
+        });
+        optEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                commitOption(optEl);
+            }
         });
     });
 }
@@ -1251,13 +1268,23 @@ function renderTimeTab(container) {
         state.timeAvatarFilter = 'all';
     }
 
+    const nameCounts = new Map();
+    for (const c of recordedChars) {
+        const displayName = c.name || c.avatar;
+        nameCounts.set(displayName, (nameCounts.get(displayName) || 0) + 1);
+    }
+
     const pickerOptions = [
         { value: 'all', label: '全部角色', pinned: true },
-        ...recordedChars.map((c) => ({
-            value: c.avatar,
-            label: c.name || c.avatar,
-            sub: c.avatar !== c.name ? c.avatar : '',
-        })),
+        ...recordedChars.map((c) => {
+            const displayName = c.name || c.avatar;
+            const isDup = (nameCounts.get(displayName) || 0) > 1;
+            return {
+                value: c.avatar,
+                label: displayName,
+                sub: isDup && c.avatar !== displayName ? c.avatar : '',
+            };
+        }),
     ];
 
     const analytics = computeTimeAnalytics(state.timeAvatarFilter, {
@@ -1486,11 +1513,19 @@ function renderBranchesTab(container) {
     const tree = entry?.branchTree || null;
     const stats = tree?.stats || null;
 
-    const pickerOptions = selectable.map((c) => ({
-        value: c.avatar,
-        label: `${c.name}${c.hasScan ? '' : ' (未扫描)'}`,
-        sub: c.avatar !== c.name ? c.avatar : '',
-    }));
+    const branchNameCounts = new Map();
+    for (const c of selectable) {
+        branchNameCounts.set(c.name, (branchNameCounts.get(c.name) || 0) + 1);
+    }
+
+    const pickerOptions = selectable.map((c) => {
+        const isDup = (branchNameCounts.get(c.name) || 0) > 1;
+        return {
+            value: c.avatar,
+            label: `${c.name}${c.hasScan ? '' : ' (未扫描)'}`,
+            sub: isDup && c.avatar !== c.name ? c.avatar : '',
+        };
+    });
 
     const statusBanner = state.statusMessage
         ? `<div class="st-ledger-banner st-ledger-banner-${escapeHtml(state.statusMessage.type)}">

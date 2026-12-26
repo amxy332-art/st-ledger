@@ -320,3 +320,402 @@ export function sleep(ms) {
     if (!ms || ms <= 0) return Promise.resolve();
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/* ============================================================================
+ * Native Adaptive Color Engine (Zero External Dependencies)
+ * Extracts SillyTavern theme variables and derives opaque semantic UI tokens.
+ * ========================================================================== */
+
+function clamp01(v) {
+    return Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0));
+}
+
+function clamp255(v) {
+    return Math.min(255, Math.max(0, Math.round(Number.isFinite(v) ? v : 0)));
+}
+
+/**
+ * Parse a CSS color string (#RGB, #RGBA, #RRGGBB, #RRGGBBAA, rgb(), rgba())
+ * into { r, g, b, a } with r/g/b in 0..255 and a in 0..1.
+ * @param {unknown} str
+ * @returns {{ r: number, g: number, b: number, a: number } | null}
+ */
+export function parseCssColor(str) {
+    if (typeof str !== 'string') return null;
+    const raw = str.trim().toLowerCase();
+    if (!raw || raw === 'transparent' || raw === 'none') return null;
+
+    const hexMatch = raw.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+    if (hexMatch) {
+        const hex = hexMatch[1];
+        if (hex.length === 3 || hex.length === 4) {
+            const r = parseInt(hex[0] + hex[0], 16);
+            const g = parseInt(hex[1] + hex[1], 16);
+            const b = parseInt(hex[2] + hex[2], 16);
+            const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
+            return { r, g, b, a: clamp01(a) };
+        }
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+        return { r, g, b, a: clamp01(a) };
+    }
+
+    const rgbMatch = raw.match(
+        /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d+(?:\.\d+)?%?))?\s*\)$/,
+    );
+    if (rgbMatch) {
+        const r = clamp255(Number(rgbMatch[1]));
+        const g = clamp255(Number(rgbMatch[2]));
+        const b = clamp255(Number(rgbMatch[3]));
+        let a = 1;
+        if (rgbMatch[4] !== undefined) {
+            a = rgbMatch[4].endsWith('%')
+                ? Number(rgbMatch[4].slice(0, -1)) / 100
+                : Number(rgbMatch[4]);
+        }
+        return { r, g, b, a: clamp01(a) };
+    }
+
+    return null;
+}
+
+/**
+ * Convert sRGB { r, g, b } (0..255) to HSL { h (0..360), s (0..1), l (0..1) }.
+ * @param {{ r: number, g: number, b: number }} rgb
+ */
+export function rgbToHsl(rgb) {
+    const r = clamp255(rgb.r) / 255;
+    const g = clamp255(rgb.g) / 255;
+    const b = clamp255(rgb.b) / 255;
+
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const d = max - min;
+    const l = (max + min) / 2;
+
+    if (d === 0) {
+        return { h: 0, s: 0, l };
+    }
+
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    let h = 0;
+    if (max === r) {
+        h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    } else if (max === g) {
+        h = ((b - r) / d + 2) * 60;
+    } else {
+        h = ((r - g) / d + 4) * 60;
+    }
+    return { h, s, l };
+}
+
+/**
+ * Convert HSL { h (0..360), s (0..1), l (0..1) } to sRGB { r, g, b, a }.
+ * @param {{ h: number, s: number, l: number, a?: number }} hsl
+ */
+export function hslToRgb(hsl) {
+    const h = (((Number(hsl.h) || 0) % 360) + 360) % 360;
+    const s = clamp01(hsl.s);
+    const l = clamp01(hsl.l);
+    const a = hsl.a !== undefined ? clamp01(hsl.a) : 1;
+
+    if (s === 0) {
+        const v = clamp255(l * 255);
+        return { r: v, g: v, b: v, a };
+    }
+
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    const hueToChannel = (t) => {
+        let u = t;
+        if (u < 0) u += 1;
+        if (u > 1) u -= 1;
+        if (u < 1 / 6) return p + (q - p) * 6 * u;
+        if (u < 1 / 2) return q;
+        if (u < 2 / 3) return p + (q - p) * (2 / 3 - u) * 6;
+        return p;
+    };
+
+    const hk = h / 360;
+    return {
+        r: clamp255(hueToChannel(hk + 1 / 3) * 255),
+        g: clamp255(hueToChannel(hk) * 255),
+        b: clamp255(hueToChannel(hk - 1 / 3) * 255),
+        a,
+    };
+}
+
+/**
+ * Linearly mix two RGB colors: ratio = 0 returns c1, ratio = 1 returns c2.
+ * @param {{ r: number, g: number, b: number }} c1
+ * @param {{ r: number, g: number, b: number }} c2
+ * @param {number} ratio
+ */
+export function mixRgb(c1, c2, ratio) {
+    const t = clamp01(ratio);
+    return {
+        r: clamp255(c1.r + (c2.r - c1.r) * t),
+        g: clamp255(c1.g + (c2.g - c1.g) * t),
+        b: clamp255(c1.b + (c2.b - c1.b) * t),
+        a: 1,
+    };
+}
+
+/**
+ * Alpha-composite foreground color over an opaque background color.
+ * @param {{ r: number, g: number, b: number, a?: number }} fg
+ * @param {{ r: number, g: number, b: number }} bg
+ */
+function compositeOver(fg, bg) {
+    const alpha = fg.a !== undefined ? clamp01(fg.a) : 1;
+    if (alpha >= 0.999) return { r: clamp255(fg.r), g: clamp255(fg.g), b: clamp255(fg.b), a: 1 };
+    return mixRgb(bg, fg, alpha);
+}
+
+/**
+ * Format an RGB color as #RRGGBB.
+ * @param {{ r: number, g: number, b: number }} rgb
+ */
+export function rgbToHex(rgb) {
+    const toHex = (n) => clamp255(n).toString(16).padStart(2, '0');
+    return `#${toHex(rgb.r)}${toHex(rgb.g)}${toHex(rgb.b)}`;
+}
+
+/**
+ * Format an RGB color as rgba(r, g, b, alpha).
+ * @param {{ r: number, g: number, b: number }} rgb
+ * @param {number} alpha
+ */
+function rgbToRgba(rgb, alpha) {
+    const a = Math.round(clamp01(alpha) * 1000) / 1000;
+    return `rgba(${clamp255(rgb.r)}, ${clamp255(rgb.g)}, ${clamp255(rgb.b)}, ${a})`;
+}
+
+/**
+ * Compute WCAG 2.x relative luminance (0..1) of an RGB color.
+ * @param {{ r: number, g: number, b: number }} rgb
+ */
+export function getRelativeLuminance(rgb) {
+    const toLinear = (c) => {
+        const s = clamp255(c) / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * toLinear(rgb.r) + 0.7152 * toLinear(rgb.g) + 0.0722 * toLinear(rgb.b);
+}
+
+/**
+ * Compute WCAG 2.x contrast ratio (1..21) between two RGB colors.
+ * @param {{ r: number, g: number, b: number }} c1
+ * @param {{ r: number, g: number, b: number }} c2
+ */
+export function getContrastRatio(c1, c2) {
+    const l1 = getRelativeLuminance(c1);
+    const l2 = getRelativeLuminance(c2);
+    const lighter = Math.max(l1, l2);
+    const darker = Math.min(l1, l2);
+    return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Adjust a color's lightness in HSL until it reaches minContrast against bg.
+ * Preserves the original hue and saturation as much as possible.
+ */
+function ensureContrastAgainst(color, bg, minContrast, isLightBg) {
+    if (getContrastRatio(color, bg) >= minContrast) {
+        return { r: clamp255(color.r), g: clamp255(color.g), b: clamp255(color.b), a: 1 };
+    }
+    const hsl = rgbToHsl(color);
+    const step = isLightBg ? -0.025 : 0.025;
+    let best = color;
+    let bestRatio = getContrastRatio(color, bg);
+
+    for (let i = 1; i <= 40; i++) {
+        const nextL = clamp01(hsl.l + step * i);
+        const candidate = hslToRgb({ h: hsl.h, s: hsl.s, l: nextL });
+        const ratio = getContrastRatio(candidate, bg);
+        if (ratio > bestRatio) {
+            best = candidate;
+            bestRatio = ratio;
+        }
+        if (ratio >= minContrast) {
+            return candidate;
+        }
+        if (nextL <= 0 || nextL >= 1) break;
+    }
+    return best;
+}
+
+/**
+ * Dynamically derive a complete, opaque, high-contrast semantic UI token map
+ * from SillyTavern's raw active theme variables.
+ *
+ * @param {{
+ *   blurTint?: string,
+ *   chatTint?: string,
+ *   bodyColor?: string,
+ *   emColor?: string,
+ *   quoteColor?: string,
+ *   borderColor?: string,
+ *   pageBg?: string,
+ * }} [rawPalette]
+ */
+export function deriveAdaptiveThemeTokens(rawPalette = {}) {
+    const bodyParsed = parseCssColor(rawPalette.bodyColor);
+    const isLight = bodyParsed ? getRelativeLuminance(bodyParsed) < 0.45 : false;
+
+    const baseBackdrop = isLight
+        ? { r: 242, g: 238, b: 235, a: 1 } // #F2EEEB
+        : { r: 20, g: 20, b: 22, a: 1 }; // #141416
+
+    // 1. De-translucent modal background preserving tavern hue
+    const rawBgCandidate =
+        parseCssColor(rawPalette.blurTint) ||
+        parseCssColor(rawPalette.chatTint) ||
+        parseCssColor(rawPalette.pageBg);
+
+    let bgRgb = rawBgCandidate ? compositeOver(rawBgCandidate, baseBackdrop) : baseBackdrop;
+
+    // Guard against inverted polarity (e.g., dark blurTint paired with dark ink or vice versa)
+    const bgLum = getRelativeLuminance(bgRgb);
+    if (isLight && bgLum < 0.48) {
+        bgRgb = mixRgb(bgRgb, baseBackdrop, 0.78);
+    } else if (!isLight && bgLum > 0.35) {
+        bgRgb = mixRgb(bgRgb, baseBackdrop, 0.78);
+    }
+
+    // 2. Surface elevation ladder derived from bg HSL
+    const bgHsl = rgbToHsl(bgRgb);
+    const surfaceRgb = hslToRgb({
+        h: bgHsl.h,
+        s: bgHsl.s,
+        l: clamp01(bgHsl.l + (isLight ? 0.03 : 0.04)),
+    });
+    const surfaceSubtleRgb = hslToRgb({
+        h: bgHsl.h,
+        s: bgHsl.s,
+        l: clamp01(bgHsl.l + (isLight ? -0.025 : 0.018)),
+    });
+    const popoverRgb = hslToRgb({
+        h: bgHsl.h,
+        s: bgHsl.s,
+        l: clamp01(bgHsl.l + (isLight ? 0.05 : 0.07)),
+    });
+
+    // 3. Main ink, secondary/muted ink & hairline borders
+    const rawTextRgb = bodyParsed
+        ? { r: bodyParsed.r, g: bodyParsed.g, b: bodyParsed.b, a: 1 }
+        : isLight
+          ? { r: 35, g: 31, b: 32, a: 1 }
+          : { r: 237, g: 233, b: 225, a: 1 };
+    const textRgb = ensureContrastAgainst(rawTextRgb, bgRgb, 4.5, isLight);
+    const textSecondaryRgb = mixRgb(bgRgb, textRgb, 0.78);
+    const textMutedRgb = mixRgb(bgRgb, textRgb, 0.62);
+
+    // 4. Accent extraction (quoteColor -> emColor -> borderColor) with saturation & contrast guards
+    const accentSources = [rawPalette.quoteColor, rawPalette.emColor, rawPalette.borderColor];
+    let rawAccent = null;
+    for (const src of accentSources) {
+        const parsed = parseCssColor(src);
+        if (!parsed || parsed.a < 0.15) continue;
+        const solid = compositeOver(parsed, bgRgb);
+        const hsl = rgbToHsl(solid);
+        if (hsl.s > 0.08 && getContrastRatio(solid, bgRgb) > 1.15) {
+            rawAccent = solid;
+            break;
+        }
+    }
+    if (!rawAccent) {
+        rawAccent = isLight
+            ? { r: 143, g: 106, b: 108, a: 1 } // low-saturation dusty rose
+            : { r: 196, g: 169, b: 130, a: 1 }; // low-saturation warm bronze
+    }
+
+    const accentRgb = ensureContrastAgainst(rawAccent, bgRgb, 3.8, isLight);
+    const accentTextRgb = ensureContrastAgainst(rawAccent, bgRgb, 4.5, isLight);
+
+    // 5. 5-step heatmap & 24h bar chart derived seamlessly from surface + accent
+    const hm0Rgb = mixRgb(surfaceRgb, textRgb, isLight ? 0.07 : 0.06);
+    const hm1Rgb = mixRgb(surfaceRgb, accentRgb, 0.25);
+    const hm2Rgb = mixRgb(surfaceRgb, accentRgb, 0.50);
+    const hm3Rgb = mixRgb(surfaceRgb, accentRgb, 0.75);
+    const hm4Rgb = accentRgb;
+
+    // 6. Semantic status & rank badges
+    const dangerBase = isLight ? { r: 140, g: 56, b: 59, a: 1 } : { r: 214, g: 142, b: 140, a: 1 };
+    const dangerInk = ensureContrastAgainst(dangerBase, bgRgb, 4.5, isLight);
+    const successBase = isLight ? { r: 71, g: 102, b: 84, a: 1 } : { r: 175, g: 204, b: 178, a: 1 };
+    const successInk = ensureContrastAgainst(successBase, bgRgb, 4.5, isLight);
+
+    const bgHex = rgbToHex(bgRgb);
+    const surfaceHex = rgbToHex(surfaceRgb);
+    const surfaceSubtleHex = rgbToHex(surfaceSubtleRgb);
+    const popoverHex = rgbToHex(popoverRgb);
+    const textHex = rgbToHex(textRgb);
+    const textSecondaryHex = rgbToHex(textSecondaryRgb);
+    const textMutedHex = rgbToHex(textMutedRgb);
+    const accentHex = rgbToHex(accentRgb);
+    const accentTextHex = rgbToHex(accentTextRgb);
+    const hoverRgba = rgbToRgba(textRgb, isLight ? 0.06 : 0.08);
+
+    const tokens = {
+        '--st-ledger-bg': bgHex,
+        '--st-ledger-surface': surfaceHex,
+        '--st-ledger-surface-subtle': surfaceSubtleHex,
+        '--st-ledger-surface-hover': hoverRgba,
+        '--st-ledger-hover-bg': hoverRgba,
+        '--st-ledger-popover-bg': popoverHex,
+        '--st-ledger-input-bg': popoverHex,
+        '--st-ledger-ink': textHex,
+        '--st-ledger-text': textHex,
+        '--st-ledger-ink-secondary': textSecondaryHex,
+        '--st-ledger-ink-muted': textMutedHex,
+        '--st-ledger-text-muted': textMutedHex,
+        '--st-ledger-border': rgbToRgba(textRgb, 0.13),
+        '--st-ledger-border-strong': rgbToRgba(textRgb, 0.24),
+        '--st-ledger-border-subtle': rgbToRgba(textRgb, 0.075),
+        '--st-ledger-accent': accentHex,
+        '--st-ledger-accent-ink': accentTextHex,
+        '--st-ledger-accent-text': accentTextHex,
+        '--st-ledger-accent-soft': rgbToRgba(accentRgb, isLight ? 0.13 : 0.16),
+        '--st-ledger-accent-soft-hover': rgbToRgba(accentRgb, isLight ? 0.21 : 0.24),
+        '--st-ledger-accent-border': rgbToRgba(accentRgb, 0.38),
+        '--st-ledger-danger-ink': rgbToHex(dangerInk),
+        '--st-ledger-danger-bg': rgbToRgba(dangerBase, isLight ? 0.10 : 0.16),
+        '--st-ledger-danger-bg-hover': rgbToRgba(dangerBase, isLight ? 0.18 : 0.25),
+        '--st-ledger-danger-border': rgbToRgba(dangerBase, 0.36),
+        '--st-ledger-success-ink': rgbToHex(successInk),
+        '--st-ledger-success-bg': rgbToRgba(successBase, isLight ? 0.10 : 0.14),
+        '--st-ledger-success-border': rgbToRgba(successBase, 0.35),
+        '--st-ledger-shadow': isLight ? 'rgba(28, 24, 24, 0.18)' : 'rgba(0, 0, 0, 0.56)',
+        '--st-ledger-popover-shadow': isLight ? 'rgba(28, 24, 24, 0.16)' : 'rgba(0, 0, 0, 0.52)',
+        '--st-ledger-overlay-scrim': isLight ? 'rgba(28, 24, 24, 0.42)' : 'rgba(10, 10, 12, 0.74)',
+        '--st-ledger-hm-0': rgbToHex(hm0Rgb),
+        '--st-ledger-hm-1': rgbToHex(hm1Rgb),
+        '--st-ledger-hm-2': rgbToHex(hm2Rgb),
+        '--st-ledger-hm-3': rgbToHex(hm3Rgb),
+        '--st-ledger-hm-4': rgbToHex(hm4Rgb),
+        '--st-ledger-bar-fill': rgbToRgba(accentRgb, 0.46),
+        '--st-ledger-bar-hover': rgbToRgba(accentRgb, 0.74),
+        '--st-ledger-bar-peak': accentHex,
+        '--st-ledger-rank-1-bg': rgbToRgba(accentRgb, isLight ? 0.16 : 0.18),
+        '--st-ledger-rank-1-border': rgbToRgba(accentRgb, 0.42),
+        '--st-ledger-rank-1-ink': accentTextHex,
+        '--st-ledger-rank-2-bg': rgbToRgba(textRgb, 0.09),
+        '--st-ledger-rank-2-border': rgbToRgba(textRgb, 0.22),
+        '--st-ledger-rank-2-ink': textSecondaryHex,
+        '--st-ledger-rank-3-bg': rgbToRgba(accentRgb, isLight ? 0.10 : 0.12),
+        '--st-ledger-rank-3-border': rgbToRgba(accentRgb, 0.28),
+        '--st-ledger-rank-3-ink': accentTextHex,
+        '--st-ledger-scroll-thumb': rgbToRgba(textRgb, 0.20),
+    };
+
+    return {
+        isLight,
+        scheme: isLight ? 'light' : 'dark',
+        accentHue: Math.round(rgbToHsl(accentRgb).h),
+        tokens,
+    };
+}
+

@@ -49,7 +49,15 @@ import {
     detectTavernColorScheme,
     resolveEffectiveUiTheme,
 } from '../src/ui.js';
-import { parseSTDate, stripJsonlExt, toLocalDateKey } from '../src/utils.js';
+import {
+    deriveAdaptiveThemeTokens,
+    getContrastRatio,
+    parseCssColor,
+    parseSTDate,
+    rgbToHsl,
+    stripJsonlExt,
+    toLocalDateKey,
+} from '../src/utils.js';
 
 function setupMockSTContext(characters = []) {
     let saveCount = 0;
@@ -1194,6 +1202,75 @@ test('16. UI theme system v0.2.6: detectTavernColorScheme, uiTheme persistence/i
     assert.ok(css.includes('data-st-ledger-theme="slate"'), 'style.css must define slate theme tokens');
     assert.ok(css.includes('--st-ledger-popover-bg'), 'style.css must define semantic popover surface token');
 });
+
+test('17. Dynamic tavern color engine v0.2.7: translucent light/dark derivation, contrast >= 4.5, accent hue & non-button picker options', () => {
+    // 1. Simulated translucent warm light tavern theme (rose/peach aesthetic)
+    const warmLight = deriveAdaptiveThemeTokens({
+        blurTint: 'rgba(246, 224, 222, 0.72)',
+        bodyColor: '#2B2324',
+        quoteColor: '#C46E78',
+        emColor: '#A85C66',
+        borderColor: 'rgba(120, 80, 84, 0.25)',
+    });
+    assert.equal(warmLight.isLight, true);
+    assert.equal(warmLight.scheme, 'light');
+
+    const lightBg = parseCssColor(warmLight.tokens['--st-ledger-bg']);
+    const lightPopover = parseCssColor(warmLight.tokens['--st-ledger-popover-bg']);
+    const lightText = parseCssColor(warmLight.tokens['--st-ledger-text']);
+    const lightAccent = parseCssColor(warmLight.tokens['--st-ledger-accent']);
+    const lightAccentText = parseCssColor(warmLight.tokens['--st-ledger-accent-text']);
+
+    assert.ok(lightBg && lightBg.a === 1, 'Light modal bg must be 100% opaque');
+    assert.ok(lightPopover && lightPopover.a === 1, 'Light popover bg must be 100% opaque');
+    assert.ok(getContrastRatio(lightText, lightBg) >= 4.5, 'Main text contrast must be >= 4.5');
+    assert.ok(getContrastRatio(lightAccent, lightBg) >= 3.8, 'Graphic accent contrast must be >= 3.8');
+    assert.ok(getContrastRatio(lightAccentText, lightBg) >= 4.5, 'Accent text contrast must be >= 4.5');
+
+    // Accent must inherit the rose hue (~353deg) from quoteColor
+    const srcLightHue = rgbToHsl(parseCssColor('#C46E78')).h;
+    const derivedLightHue = rgbToHsl(lightAccent).h;
+    const lightHueDiff = Math.min(Math.abs(srcLightHue - derivedLightHue), 360 - Math.abs(srcLightHue - derivedLightHue));
+    assert.ok(lightHueDiff <= 15, `Accent hue should preserve source hue (diff=${lightHueDiff.toFixed(1)}°)`);
+
+    // 5-step heatmap scale must be complete opaque hex colors
+    for (let i = 0; i <= 4; i++) {
+        const hm = parseCssColor(warmLight.tokens[`--st-ledger-hm-${i}`]);
+        assert.ok(hm && hm.a === 1, `Heatmap level ${i} must be opaque`);
+    }
+
+    // 2. Simulated translucent cool dark tavern theme (deep navy/ice-blue aesthetic)
+    const coolDark = deriveAdaptiveThemeTokens({
+        blurTint: 'rgba(18, 28, 44, 0.75)',
+        bodyColor: '#DCE4F2',
+        quoteColor: '#6BA3D6',
+        borderColor: 'rgba(130, 160, 200, 0.25)',
+    });
+    assert.equal(coolDark.isLight, false);
+    assert.equal(coolDark.scheme, 'dark');
+
+    const darkBg = parseCssColor(coolDark.tokens['--st-ledger-bg']);
+    const darkText = parseCssColor(coolDark.tokens['--st-ledger-text']);
+    const darkAccent = parseCssColor(coolDark.tokens['--st-ledger-accent']);
+    const darkAccentText = parseCssColor(coolDark.tokens['--st-ledger-accent-text']);
+
+    assert.ok(darkBg && darkBg.a === 1, 'Dark modal bg must be 100% opaque');
+    assert.ok(getContrastRatio(darkText, darkBg) >= 4.5, 'Dark main text contrast must be >= 4.5');
+    assert.ok(getContrastRatio(darkAccent, darkBg) >= 3.8, 'Dark graphic accent contrast must be >= 3.8');
+    assert.ok(getContrastRatio(darkAccentText, darkBg) >= 4.5, 'Dark accent text contrast must be >= 4.5');
+
+    const srcDarkHue = rgbToHsl(parseCssColor('#6BA3D6')).h;
+    const derivedDarkHue = rgbToHsl(darkAccent).h;
+    const darkHueDiff = Math.min(Math.abs(srcDarkHue - derivedDarkHue), 360 - Math.abs(srcDarkHue - derivedDarkHue));
+    assert.ok(darkHueDiff <= 15, `Dark accent hue should preserve source blue hue (diff=${darkHueDiff.toFixed(1)}°)`);
+
+    // 3. Anti-hijack regression check: picker options use <div role="option" tabindex="0">, never <button>
+    const uiSrc = fs.readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8');
+    assert.equal(/<button[^>]*st-ledger-picker-option/i.test(uiSrc), false, 'Picker options must NOT use <button>');
+    assert.ok(/<div[\s\S]*?st-ledger-picker-option[\s\S]*?role="option"/i.test(uiSrc), 'Picker options must use <div role="option">');
+    assert.ok(uiSrc.includes('(pointer: fine)'), 'Picker search autofocus must be guarded by (pointer: fine)');
+});
+
 
 
 
