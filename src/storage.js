@@ -26,6 +26,8 @@ const changeListeners = new Set();
 /** Fallback store when running outside SillyTavern (e.g., unit tests). */
 let fallbackStore = null;
 
+export const VALID_UI_THEMES = ['auto', 'parchment', 'obsidian', 'slate'];
+
 /**
  * Default extension settings.
  */
@@ -33,6 +35,7 @@ export function createDefaultSettings() {
     return {
         autoScanOnStartup: true,
         includeHiddenMessages: true,
+        uiTheme: 'auto',
     };
 }
 
@@ -257,6 +260,9 @@ function normalizeStore(raw) {
             typeof rawSettings.includeHiddenMessages === 'boolean'
                 ? rawSettings.includeHiddenMessages
                 : defaults.includeHiddenMessages,
+        uiTheme: VALID_UI_THEMES.includes(rawSettings.uiTheme)
+            ? rawSettings.uiTheme
+            : defaults.uiTheme,
     };
 
     if (store.lastScanDiagnostics && typeof store.lastScanDiagnostics === 'object') {
@@ -495,7 +501,7 @@ export function getSettings() {
 
 /**
  * Update extension settings and persist.
- * @param {Partial<{ autoScanOnStartup: boolean }>} partial
+ * @param {Partial<{ autoScanOnStartup: boolean, includeHiddenMessages: boolean, uiTheme: 'auto'|'parchment'|'obsidian'|'slate' }>} partial
  */
 export function updateSettings(partial) {
     const store = getStore();
@@ -504,6 +510,9 @@ export function updateSettings(partial) {
     }
     if (typeof partial?.includeHiddenMessages === 'boolean') {
         store.settings.includeHiddenMessages = partial.includeHiddenMessages;
+    }
+    if (typeof partial?.uiTheme === 'string' && VALID_UI_THEMES.includes(partial.uiTheme)) {
+        store.settings.uiTheme = partial.uiTheme;
     }
     saveStore();
     return store.settings;
@@ -871,6 +880,14 @@ export function importLedgerData(input) {
 
     if (incomingStore.lastFullSyncAt > store.lastFullSyncAt) {
         store.lastFullSyncAt = incomingStore.lastFullSyncAt;
+    }
+
+    if (
+        rawData.settings &&
+        VALID_UI_THEMES.includes(rawData.settings.uiTheme) &&
+        store.settings.uiTheme === 'auto'
+    ) {
+        store.settings.uiTheme = rawData.settings.uiTheme;
     }
 
     for (const [avatar, incoming] of Object.entries(incomingStore.characters)) {

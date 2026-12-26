@@ -90,6 +90,153 @@ let uiListenersBound = false;
 let drawerMounted = false;
 let chatChangedBound = false;
 
+const UI_THEME_CYCLE = [
+    { id: 'auto', label: '自动', title: '跟随酒馆明暗主题自动切换' },
+    { id: 'parchment', label: '纸本', title: '浅色纸本档案主题' },
+    { id: 'obsidian', label: '墨夜', title: '深色墨夜刊物主题' },
+    { id: 'slate', label: '雾蓝', title: '深色雾蓝图录主题' },
+];
+
+/**
+ * Parse a CSS hex or rgb()/rgba() color string into [r, g, b] in 0..255.
+ * @param {string} raw
+ * @returns {[number, number, number] | null}
+ */
+function parseCssRgb(raw) {
+    if (typeof raw !== 'string') return null;
+    const str = raw.trim().toLowerCase();
+    if (!str) return null;
+
+    const hexMatch = str.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+    if (hexMatch) {
+        const hex = hexMatch[1];
+        if (hex.length === 3 || hex.length === 4) {
+            return [
+                parseInt(hex[0] + hex[0], 16),
+                parseInt(hex[1] + hex[1], 16),
+                parseInt(hex[2] + hex[2], 16),
+            ];
+        }
+        return [
+            parseInt(hex.slice(0, 2), 16),
+            parseInt(hex.slice(2, 4), 16),
+            parseInt(hex.slice(4, 6), 16),
+        ];
+    }
+
+    const rgbMatch = str.match(
+        /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)/,
+    );
+    if (rgbMatch) {
+        return [
+            Math.min(255, Math.max(0, Number(rgbMatch[1]))),
+            Math.min(255, Math.max(0, Number(rgbMatch[2]))),
+            Math.min(255, Math.max(0, Number(rgbMatch[3]))),
+        ];
+    }
+
+    return null;
+}
+
+/**
+ * Compute WCAG 2.x relative luminance (0..1) from sRGB 0..255 channels.
+ * @param {number} r
+ * @param {number} g
+ * @param {number} b
+ */
+function relativeLuminance(r, g, b) {
+    const toLinear = (c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/**
+ * Detect SillyTavern's active color scheme ('light' or 'dark') from text luminance.
+ * Prioritizes --SmartThemeBodyColor, falling back to getComputedStyle(document.body).color.
+ * Text luminance < 0.45 (dark ink) => 'light' theme; otherwise => 'dark' theme.
+ *
+ * @param {string} [colorOverride] - Optional CSS color string for deterministic testing.
+ * @returns {'light' | 'dark'}
+ */
+export function detectTavernColorScheme(colorOverride) {
+    let rgb = colorOverride !== undefined ? parseCssRgb(colorOverride) : null;
+
+    if (!rgb && typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        try {
+            const rootStyle = getComputedStyle(document.documentElement);
+            const varColor = rootStyle.getPropertyValue('--SmartThemeBodyColor').trim();
+            rgb = parseCssRgb(varColor);
+
+            if (!rgb && document.body) {
+                const bodyColor = getComputedStyle(document.body).color;
+                rgb = parseCssRgb(bodyColor);
+            }
+        } catch {
+            rgb = null;
+        }
+    }
+
+    if (!rgb) return 'dark';
+    const lum = relativeLuminance(rgb[0], rgb[1], rgb[2]);
+    return lum < 0.45 ? 'light' : 'dark';
+}
+
+/**
+ * Resolve the effective semantic theme ('parchment' | 'obsidian' | 'slate')
+ * from a user preference ('auto' | 'parchment' | 'obsidian' | 'slate').
+ *
+ * @param {string} [preference]
+ * @param {string} [colorOverride]
+ * @returns {'parchment' | 'obsidian' | 'slate'}
+ */
+export function resolveEffectiveUiTheme(preference, colorOverride) {
+    const pref = preference ?? getSettings().uiTheme ?? 'auto';
+    if (pref === 'parchment' || pref === 'obsidian' || pref === 'slate') {
+        return pref;
+    }
+    return detectTavernColorScheme(colorOverride) === 'light' ? 'parchment' : 'obsidian';
+}
+
+/**
+ * Apply the resolved data-st-ledger-theme attribute to drawer and modal containers
+ * and refresh the header theme switcher button label.
+ */
+function applyUiTheme() {
+    if (typeof document === 'undefined') return;
+    const pref = getSettings().uiTheme || 'auto';
+    const effective = resolveEffectiveUiTheme(pref);
+
+    const drawer = document.getElementById(DRAWER_ID);
+    if (drawer) {
+        drawer.setAttribute('data-st-ledger-theme', effective);
+    }
+
+    const modal = document.querySelector(`#${MODAL_ID} .st-ledger-modal`);
+    if (modal) {
+        modal.setAttribute('data-st-ledger-theme', effective);
+    }
+
+    const themeBtn = document.getElementById('st-ledger-theme-btn');
+    if (themeBtn) {
+        const meta = UI_THEME_CYCLE.find((t) => t.id === pref) || UI_THEME_CYCLE[0];
+        const labelEl = themeBtn.querySelector('.st-ledger-theme-btn-label');
+        if (labelEl) {
+            labelEl.textContent = meta.label;
+        }
+        themeBtn.setAttribute('title', `面板主题：${meta.label}（点击切换 自动 / 纸本 / 墨夜 / 雾蓝）`);
+    }
+}
+
+function cycleUiTheme() {
+    const current = getSettings().uiTheme || 'auto';
+    const idx = UI_THEME_CYCLE.findIndex((t) => t.id === current);
+    const next = UI_THEME_CYCLE[(idx + 1) % UI_THEME_CYCLE.length];
+    updateSettings({ uiTheme: next.id });
+    applyUiTheme();
+}
+
 /**
  * Mount the Extensions Drawer entry and bind global modal, sync, and CHAT_CHANGED listeners.
  */
@@ -113,6 +260,7 @@ export function initUI() {
 
     if (!uiListenersBound) {
         onStoreChange(() => {
+            applyUiTheme();
             updateDrawerSummary();
             updateHeaderSyncStatus();
             if (state.isOpen) {
@@ -215,6 +363,7 @@ function mountDrawerEntry() {
         }
     });
 
+    applyUiTheme();
     updateDrawerSummary();
     return true;
 }
@@ -274,6 +423,7 @@ export function openModal(tab) {
     syncContextCharacterSelection();
 
     ensureModalShell();
+    applyUiTheme();
     const backdrop = document.getElementById(MODAL_ID);
     if (backdrop) {
         backdrop.classList.add('st-ledger-open');
@@ -321,8 +471,12 @@ function ensureModalShell() {
     backdrop.setAttribute('aria-modal', 'true');
     backdrop.setAttribute('aria-label', 'Ledger 对话统计面板');
 
+    const effectiveTheme = resolveEffectiveUiTheme();
+    const pref = getSettings().uiTheme || 'auto';
+    const themeMeta = UI_THEME_CYCLE.find((t) => t.id === pref) || UI_THEME_CYCLE[0];
+
     backdrop.innerHTML = `
-        <div class="st-ledger-modal">
+        <div class="st-ledger-modal" data-st-ledger-theme="${escapeHtml(effectiveTheme)}">
             <header class="st-ledger-header">
                 <div class="st-ledger-title-group">
                     <h2 class="st-ledger-title">Ledger</h2>
@@ -330,6 +484,16 @@ function ensureModalShell() {
                 </div>
                 <div class="st-ledger-header-actions">
                     <div class="st-ledger-sync-badge-wrap" id="st-ledger-header-sync"></div>
+                    <button
+                        type="button"
+                        class="st-ledger-theme-btn"
+                        id="st-ledger-theme-btn"
+                        title="面板主题：${escapeHtml(themeMeta.label)}（点击切换 自动 / 纸本 / 墨夜 / 雾蓝）"
+                        aria-label="切换面板主题"
+                    >
+                        <span class="st-ledger-theme-btn-dot"></span>
+                        <span class="st-ledger-theme-btn-label">${escapeHtml(themeMeta.label)}</span>
+                    </button>
                     <button type="button" class="st-ledger-close-btn" id="st-ledger-close-btn" aria-label="关闭面板">×</button>
                 </div>
             </header>
@@ -353,6 +517,7 @@ function ensureModalShell() {
         }
     });
 
+    backdrop.querySelector('#st-ledger-theme-btn')?.addEventListener('click', () => cycleUiTheme());
     backdrop.querySelector('#st-ledger-close-btn')?.addEventListener('click', () => closeModal());
     backdrop.querySelector('#st-ledger-header-sync')?.addEventListener('click', (e) => {
         if (e.target.closest('#st-ledger-header-stop')) {

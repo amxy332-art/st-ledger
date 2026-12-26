@@ -35,6 +35,7 @@ import {
     _resetFallbackStoreForTest,
     clearLedgerData,
     exportLedgerData,
+    getSettings,
     getStore,
     importLedgerData,
     recordGeneration,
@@ -42,7 +43,12 @@ import {
     resetCharacterManualAdjust,
     saveCharacterScanResult,
     setCharacterManualAdjust,
+    updateSettings,
 } from '../src/storage.js';
+import {
+    detectTavernColorScheme,
+    resolveEffectiveUiTheme,
+} from '../src/ui.js';
 import { parseSTDate, stripJsonlExt, toLocalDateKey } from '../src/utils.js';
 
 function setupMockSTContext(characters = []) {
@@ -1141,5 +1147,53 @@ test('15. Editorial v0.2.5: 20w/26w exact 638px flush heatmap, 76x76 geometric s
     const smallScaled = scaleHourlyValue(5, 200);
     assert.ok(smallScaled > 0.1 && smallScaled < 0.2, `Expected gentle nonlinear boost (got ${smallScaled})`);
 });
+
+test('16. UI theme system v0.2.6: detectTavernColorScheme, uiTheme persistence/import-export & CSS regression checks', () => {
+    setupMockSTContext([]);
+
+    // 1. Light tavern theme detection (dark ink -> luminance < 0.45 -> 'light' -> 'parchment')
+    assert.equal(detectTavernColorScheme('#231F20'), 'light');
+    assert.equal(detectTavernColorScheme('rgb(35, 31, 32)'), 'light');
+    assert.equal(detectTavernColorScheme('#333'), 'light');
+    assert.equal(resolveEffectiveUiTheme('auto', '#231F20'), 'parchment');
+
+    // 2. Dark tavern theme detection (light ink -> luminance >= 0.45 -> 'dark' -> 'obsidian')
+    assert.equal(detectTavernColorScheme('#EDE9E1'), 'dark');
+    assert.equal(detectTavernColorScheme('rgb(230, 232, 238)'), 'dark');
+    assert.equal(detectTavernColorScheme('#ffffff'), 'dark');
+    assert.equal(resolveEffectiveUiTheme('auto', '#EDE9E1'), 'obsidian');
+
+    // 3. Explicit theme overrides bypass auto-detection
+    assert.equal(resolveEffectiveUiTheme('slate', '#231F20'), 'slate');
+    assert.equal(resolveEffectiveUiTheme('parchment', '#EDE9E1'), 'parchment');
+    assert.equal(resolveEffectiveUiTheme('obsidian', '#231F20'), 'obsidian');
+
+    // 4. uiTheme setting default, persistence, invalid-value rejection & JSON import/export
+    assert.equal(getSettings().uiTheme, 'auto');
+    updateSettings({ uiTheme: 'parchment' });
+    assert.equal(getSettings().uiTheme, 'parchment');
+    updateSettings({ uiTheme: 'invalid-theme-id' });
+    assert.equal(getSettings().uiTheme, 'parchment', 'Invalid uiTheme must be ignored');
+
+    const exported = JSON.stringify(exportLedgerData());
+    setupMockSTContext([]);
+    assert.equal(getSettings().uiTheme, 'auto');
+    importLedgerData(exported);
+    assert.equal(getSettings().uiTheme, 'parchment', 'Imported backup should restore uiTheme when local is auto');
+
+    // Legacy backup without uiTheme defaults cleanly to 'auto'
+    setupMockSTContext([]);
+    importLedgerData(JSON.stringify({ meta: { app: 'st-ledger', schemaVersion: 2 }, data: { characters: {} } }));
+    assert.equal(getSettings().uiTheme, 'auto');
+
+    // 5. CSS static regression checks: semantic tokens present, zero hardcoded black popover bg
+    const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    assert.equal(css.includes('rgba(24, 24, 26'), false, 'style.css must not contain hardcoded black popover background');
+    assert.ok(css.includes('data-st-ledger-theme="parchment"'), 'style.css must define parchment theme tokens');
+    assert.ok(css.includes('data-st-ledger-theme="obsidian"'), 'style.css must define obsidian theme tokens');
+    assert.ok(css.includes('data-st-ledger-theme="slate"'), 'style.css must define slate theme tokens');
+    assert.ok(css.includes('--st-ledger-popover-bg'), 'style.css must define semantic popover surface token');
+});
+
 
 
