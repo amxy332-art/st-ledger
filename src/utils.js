@@ -719,3 +719,32 @@ export function deriveAdaptiveThemeTokens(rawPalette = {}) {
     };
 }
 
+/**
+ * Extract SillyTavern's raw computed theme variables from the live DOM.
+ * Shared by both the control panel UI and the Canvas 2D share poster module.
+ * @returns {{ blurTint?: string, chatTint?: string, bodyColor?: string, emColor?: string, quoteColor?: string, borderColor?: string, pageBg?: string }}
+ */
+export function extractTavernRawPalette() {
+    if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+        return {};
+    }
+    try {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const bodyStyle = document.body ? getComputedStyle(document.body) : null;
+        const readVar = (name) => rootStyle.getPropertyValue(name).trim();
+
+        return {
+            blurTint: readVar('--SmartThemeBlurTintColor'),
+            chatTint: readVar('--SmartThemeChatTintColor'),
+            bodyColor: readVar('--SmartThemeBodyColor') || bodyStyle?.color || '',
+            emColor: readVar('--SmartThemeEmColor'),
+            quoteColor: readVar('--SmartThemeQuoteColor'),
+            borderColor: readVar('--SmartThemeBorderColor'),
+            pageBg: bodyStyle?.backgroundColor || '',
+        };
+    } catch {
+        return {};
+    }
+}
+
+

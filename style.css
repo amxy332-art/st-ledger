@@ -1844,8 +1844,8 @@
 
 .st-ledger-share-themes {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
 }
 
 .st-ledger-share-theme-card {
@@ -1985,5 +1985,10 @@
     .st-ledger-share-controls {
         overflow-y: visible;
         padding: 12px;
+    }
+
+    .st-ledger-share-themes {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
     }
 }

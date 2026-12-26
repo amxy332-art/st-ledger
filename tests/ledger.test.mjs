@@ -20,9 +20,11 @@ import {
 import {
     POSTER_SCALE,
     POSTER_THEMES,
+    POSTER_THEME_LIST,
     POSTER_WIDTH,
     buildPosterFileName,
     buildSharePayload,
+    buildTavernPosterTheme,
     computePosterLayout,
     derivePersonaTags,
     getPosterTheme,
@@ -1270,6 +1272,79 @@ test('17. Dynamic tavern color engine v0.2.7: translucent light/dark derivation,
     assert.ok(/<div[\s\S]*?st-ledger-picker-option[\s\S]*?role="option"/i.test(uiSrc), 'Picker options must use <div role="option">');
     assert.ok(uiSrc.includes('(pointer: fine)'), 'Picker search autofocus must be guarded by (pointer: fine)');
 });
+
+test('18. Dynamic tavern poster theme v0.2.8: light/dark derivation, 100% key parity, grain polarity & graceful fallback', () => {
+    const requiredKeys = Object.keys(POSTER_THEMES.obsidian);
+    assert.equal(POSTER_THEME_LIST.length, 4);
+    assert.ok(POSTER_THEME_LIST.some((t) => t.id === 'tavern'));
+    assert.equal(POSTER_THEMES.tavern.name, '随酒馆');
+    assert.equal(POSTER_THEMES.tavern.subtitle, 'TAVERN EDITION');
+
+    // 1. Translucent warm light tavern skin
+    const rawLight = {
+        blurTint: 'rgba(246, 224, 222, 0.72)',
+        bodyColor: '#2B2324',
+        quoteColor: '#C46E78',
+        borderColor: 'rgba(120, 80, 84, 0.25)',
+    };
+    const lightPosterTheme = getPosterTheme('tavern', rawLight);
+    assert.equal(lightPosterTheme.id, 'tavern');
+    assert.equal(lightPosterTheme.subtitle, 'TAVERN EDITION');
+    assert.equal(lightPosterTheme.grainLight, false, 'Light theme must use dark paper grain speckles');
+
+    for (const key of requiredKeys) {
+        assert.notEqual(lightPosterTheme[key], undefined, `Light tavern theme missing key: ${key}`);
+    }
+    const lightBg = parseCssColor(lightPosterTheme.bg);
+    const lightInk = parseCssColor(lightPosterTheme.textPrimary);
+    const lightAccent = parseCssColor(lightPosterTheme.accent);
+    assert.ok(lightBg && lightBg.a === 1, 'Light tavern poster bg must be 100% opaque');
+    assert.ok(getContrastRatio(lightInk, lightBg) >= 4.5, 'Light tavern poster ink contrast must be >= 4.5');
+    assert.ok(getContrastRatio(lightAccent, lightBg) >= 4.5, 'Light tavern poster accent contrast must be >= 4.5');
+    assert.equal(lightPosterTheme.heatmap.length, 5);
+    for (const step of lightPosterTheme.heatmap) {
+        assert.ok(parseCssColor(step), `Invalid heatmap step color: ${step}`);
+    }
+
+    // 2. Translucent cool dark tavern skin
+    const rawDark = {
+        blurTint: 'rgba(18, 28, 44, 0.75)',
+        bodyColor: '#DCE4F2',
+        quoteColor: '#6BA3D6',
+        borderColor: 'rgba(130, 160, 200, 0.25)',
+    };
+    const darkPosterTheme = buildTavernPosterTheme(rawDark);
+    assert.equal(darkPosterTheme.id, 'tavern');
+    assert.equal(darkPosterTheme.subtitle, 'TAVERN EDITION');
+    assert.equal(darkPosterTheme.grainLight, true, 'Dark theme must use light film grain speckles');
+
+    for (const key of requiredKeys) {
+        assert.notEqual(darkPosterTheme[key], undefined, `Dark tavern theme missing key: ${key}`);
+    }
+    const darkBg = parseCssColor(darkPosterTheme.bg);
+    const darkInk = parseCssColor(darkPosterTheme.textPrimary);
+    assert.ok(darkBg && darkBg.a === 1, 'Dark tavern poster bg must be 100% opaque');
+    assert.ok(getContrastRatio(darkInk, darkBg) >= 4.5, 'Dark tavern poster ink contrast must be >= 4.5');
+    assert.equal(darkPosterTheme.heatmap.length, 5);
+
+    // 3. Pre-derived token payload works directly
+    const preDerived = deriveAdaptiveThemeTokens(rawLight);
+    const fromTokens = buildTavernPosterTheme(preDerived);
+    assert.equal(fromTokens.bg, lightPosterTheme.bg);
+    assert.equal(fromTokens.grainLight, false);
+
+    // 4. Graceful fallback when called with no args / empty object in headless Node environment
+    const fallbackNoArg = getPosterTheme('tavern');
+    assert.equal(fallbackNoArg.id, 'tavern');
+    assert.equal(fallbackNoArg.subtitle, 'TAVERN EDITION');
+    for (const key of requiredKeys) {
+        assert.notEqual(fallbackNoArg[key], undefined, `Fallback tavern theme missing key: ${key}`);
+    }
+    const fallbackLight = buildTavernPosterTheme({ isLight: true });
+    assert.equal(fallbackLight.bg, POSTER_THEMES.parchment.bg);
+    assert.equal(fallbackLight.grainLight, false);
+});
+
 
 
 

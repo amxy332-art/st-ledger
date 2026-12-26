@@ -27,6 +27,7 @@ import {
     POSTER_THEME_LIST,
     createDefaultShareOptions,
     generatePosterPng,
+    getPosterTheme,
 } from './share.js';
 import {
     clearLedgerData,
@@ -42,6 +43,7 @@ import {
 import {
     deriveAdaptiveThemeTokens,
     escapeHtml,
+    extractTavernRawPalette,
     formatDateTime,
     formatDuration,
     formatNumber,
@@ -51,6 +53,8 @@ import {
     parseCssColor,
     toLocalDateKey,
 } from './utils.js';
+
+export { extractTavernRawPalette };
 
 const DRAWER_ID = 'st-ledger-drawer-root';
 const MODAL_ID = 'st-ledger-modal-backdrop';
@@ -75,6 +79,7 @@ const state = {
     adjustAvatar: null,
     shareTarget: null, // null | 'all' | character avatar
     shareOptions: createDefaultShareOptions(),
+    shareThemeTouched: false,
     sharePreviewDataUrl: '',
     sharePreviewBlob: null,
     shareFileName: '',
@@ -102,33 +107,6 @@ const UI_THEME_CYCLE = [
     { id: 'obsidian', label: '墨夜', title: '深色墨夜刊物主题' },
     { id: 'slate', label: '雾蓝', title: '深色雾蓝图录主题' },
 ];
-
-/**
- * Extract SillyTavern's raw computed theme variables from the live DOM.
- * @returns {{ blurTint: string, chatTint: string, bodyColor: string, emColor: string, quoteColor: string, borderColor: string, pageBg: string }}
- */
-export function extractTavernRawPalette() {
-    if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
-        return {};
-    }
-    try {
-        const rootStyle = getComputedStyle(document.documentElement);
-        const bodyStyle = document.body ? getComputedStyle(document.body) : null;
-        const readVar = (name) => rootStyle.getPropertyValue(name).trim();
-
-        return {
-            blurTint: readVar('--SmartThemeBlurTintColor'),
-            chatTint: readVar('--SmartThemeChatTintColor'),
-            bodyColor: readVar('--SmartThemeBodyColor') || bodyStyle?.color || '',
-            emColor: readVar('--SmartThemeEmColor'),
-            quoteColor: readVar('--SmartThemeQuoteColor'),
-            borderColor: readVar('--SmartThemeBorderColor'),
-            pageBg: bodyStyle?.backgroundColor || '',
-        };
-    } catch {
-        return {};
-    }
-}
 
 /**
  * Detect SillyTavern's active color scheme ('light' or 'dark') from text luminance.
@@ -2139,6 +2117,10 @@ function openShareStudio(targetAvatar) {
         state.sharePreviewBlob = null;
         state.shareFileName = '';
     }
+    // Smart default: when UI is in 'auto' (随酒馆) and user hasn't manually picked a poster theme this session, default to 'tavern'
+    if (!state.shareThemeTouched && (getSettings().uiTheme || 'auto') === 'auto') {
+        state.shareOptions.theme = 'tavern';
+    }
     state.shareTarget = nextTarget;
     state.shareError = '';
     state.openPickerId = null;
@@ -2264,21 +2246,34 @@ function renderShareStudio() {
     const targetLabel = resolveShareTargetLabel(state.shareTarget);
     const opts = state.shareOptions;
 
+    const liveTavernTheme = getPosterTheme('tavern');
+    const shortThemeLabels = {
+        tavern: '随酒馆',
+        obsidian: '墨夜',
+        parchment: '纸本',
+        slate: '雾蓝',
+    };
+
     const themeCardsHtml = POSTER_THEME_LIST.map((t) => {
         const active = opts.theme === t.id;
+        const resolved = t.id === 'tavern' ? liveTavernTheme : t;
+        const swatchesHtml =
+            t.id === 'tavern'
+                ? `<span class="st-ledger-share-swatch" style="background: ${resolved.bg}"></span>
+                   <span class="st-ledger-share-swatch" style="background: ${resolved.accent}"></span>`
+                : `<span class="st-ledger-share-swatch" style="background: ${resolved.swatch[0]}"></span>
+                   <span class="st-ledger-share-swatch" style="background: ${resolved.swatch[2]}"></span>`;
+        const shortLabel = shortThemeLabels[t.id] || t.name;
         return `
             <button
                 type="button"
                 class="st-ledger-share-theme-card ${active ? 'st-ledger-share-theme-active' : ''}"
                 data-share-theme="${escapeHtml(t.id)}"
+                title="${escapeHtml(t.name)}"
                 aria-pressed="${active ? 'true' : 'false'}"
             >
-                <span class="st-ledger-share-theme-swatches">
-                    <span class="st-ledger-share-swatch" style="background: ${t.swatch[0]}"></span>
-                    <span class="st-ledger-share-swatch" style="background: ${t.swatch[1]}"></span>
-                    <span class="st-ledger-share-swatch" style="background: ${t.swatch[2]}"></span>
-                </span>
-                <span class="st-ledger-share-theme-name">${escapeHtml(t.name)}</span>
+                <span class="st-ledger-share-theme-swatches">${swatchesHtml}</span>
+                <span class="st-ledger-share-theme-name">${escapeHtml(shortLabel)}</span>
             </button>
         `;
     }).join('');
@@ -2422,6 +2417,7 @@ function renderShareStudio() {
         btn.addEventListener('click', () => {
             const themeId = btn.getAttribute('data-share-theme');
             if (!themeId || state.shareOptions.theme === themeId) return;
+            state.shareThemeTouched = true;
             state.shareOptions.theme = themeId;
             slot.querySelectorAll('[data-share-theme]').forEach((b) => {
                 const isAct = b.getAttribute('data-share-theme') === themeId;

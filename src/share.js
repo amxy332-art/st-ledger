@@ -22,8 +22,12 @@ import {
 import { getStore } from './storage.js';
 import {
     dateKeyToUtcMs,
+    deriveAdaptiveThemeTokens,
+    extractTavernRawPalette,
     formatDuration,
     formatNumber,
+    getRelativeLuminance,
+    parseCssColor,
     toLocalDateKey,
     toNonNegInt,
 } from './utils.js';
@@ -147,7 +151,126 @@ export const POSTER_THEMES = {
     },
 };
 
+/**
+ * Helper: format an { r, g, b } object as rgba(r, g, b, alpha).
+ */
+function toRgba(rgb, alpha) {
+    return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
+}
+
+/**
+ * Check whether a raw palette object contains at least one non-empty color string.
+ */
+function hasRawPaletteValues(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    const keys = ['blurTint', 'chatTint', 'bodyColor', 'emColor', 'quoteColor', 'borderColor', 'pageBg'];
+    return keys.some((k) => typeof obj[k] === 'string' && obj[k].trim().length > 0);
+}
+
+/**
+ * Build a full Canvas 2D poster theme object from live SillyTavern raw palette
+ * or pre-derived `deriveAdaptiveThemeTokens` output.
+ * Reuses `deriveAdaptiveThemeTokens` from `src/utils.js` (zero duplicated color math)
+ * and guarantees 100% key parity with `POSTER_THEMES.obsidian` / `parchment`.
+ *
+ * @param {object|null} [rawPaletteOrTokens]
+ */
+export function buildTavernPosterTheme(rawPaletteOrTokens = null) {
+    let derived = null;
+
+    if (rawPaletteOrTokens && typeof rawPaletteOrTokens === 'object') {
+        if (rawPaletteOrTokens.tokens && typeof rawPaletteOrTokens.tokens === 'object') {
+            derived = rawPaletteOrTokens;
+        } else if (typeof rawPaletteOrTokens['--st-ledger-bg'] === 'string') {
+            const bgRgb = parseCssColor(rawPaletteOrTokens['--st-ledger-bg']);
+            const isLight = bgRgb ? getRelativeLuminance(bgRgb) >= 0.45 : false;
+            derived = { isLight, tokens: rawPaletteOrTokens };
+        } else if (hasRawPaletteValues(rawPaletteOrTokens)) {
+            derived = deriveAdaptiveThemeTokens(rawPaletteOrTokens);
+        }
+    }
+
+    if (!derived) {
+        const fallbackBase =
+            rawPaletteOrTokens && rawPaletteOrTokens.isLight === true
+                ? POSTER_THEMES.parchment
+                : POSTER_THEMES.obsidian;
+        return {
+            ...fallbackBase,
+            id: 'tavern',
+            name: '随酒馆',
+            subtitle: 'TAVERN EDITION',
+            heatmap: fallbackBase.heatmap.slice(),
+            mixColors: fallbackBase.mixColors.slice(),
+            swatch: fallbackBase.swatch.slice(),
+        };
+    }
+
+    const t = derived.tokens || {};
+    const isLight = Boolean(derived.isLight);
+    const fallbackBase = isLight ? POSTER_THEMES.parchment : POSTER_THEMES.obsidian;
+
+    const bg = t['--st-ledger-bg'] || fallbackBase.bg;
+    const cardBg = t['--st-ledger-surface'] || fallbackBase.cardBg;
+    const textPrimary = t['--st-ledger-text'] || t['--st-ledger-ink'] || fallbackBase.textPrimary;
+    const textSecondary = t['--st-ledger-ink-secondary'] || fallbackBase.textSecondary;
+    const textMuted = t['--st-ledger-text-muted'] || t['--st-ledger-ink-muted'] || fallbackBase.textMuted;
+    const accent =
+        (isLight ? t['--st-ledger-accent-text'] || t['--st-ledger-accent-ink'] : t['--st-ledger-accent']) ||
+        fallbackBase.accent;
+
+    const inkRgb = parseCssColor(textPrimary) || (isLight ? { r: 35, g: 31, b: 32 } : { r: 237, g: 233, b: 225 });
+    const accentRgb = parseCssColor(accent) || (isLight ? { r: 143, g: 106, b: 108 } : { r: 196, g: 169, b: 130 });
+
+    const rule = t['--st-ledger-border'] || fallbackBase.rule;
+    const ruleStrong = t['--st-ledger-border-strong'] || fallbackBase.ruleStrong;
+    const frameBorder = t['--st-ledger-border-subtle'] || fallbackBase.frameBorder;
+
+    const hm0 = toRgba(inkRgb, isLight ? 0.032 : 0.03);
+    const hm1 = t['--st-ledger-hm-1'] || fallbackBase.heatmap[1];
+    const hm2 = t['--st-ledger-hm-2'] || fallbackBase.heatmap[2];
+    const hm3 = t['--st-ledger-hm-3'] || fallbackBase.heatmap[3];
+    const hm4 = t['--st-ledger-hm-4'] || accent;
+
+    return {
+        id: 'tavern',
+        name: '随酒馆',
+        subtitle: 'TAVERN EDITION',
+        bg,
+        cardBg,
+        border: rule,
+        divider: rule,
+        dividerStrong: ruleStrong,
+        rule,
+        ruleStrong,
+        frameBorder,
+        textPrimary,
+        textSecondary,
+        textMuted,
+        inkMuted: textMuted,
+        accent,
+        accentSoft: t['--st-ledger-accent-soft'] || toRgba(accentRgb, 0.14),
+        accentStroke: t['--st-ledger-accent-border'] || toRgba(accentRgb, 0.45),
+        barFill: toRgba(inkRgb, isLight ? 0.28 : 0.34),
+        barPeak: accent,
+        curveFill: toRgba(accentRgb, isLight ? 0.13 : 0.14),
+        curveStroke: toRgba(accentRgb, isLight ? 0.46 : 0.42),
+        heatmap: [hm0, hm1, hm2, hm3, hm4],
+        heatmapEmptyBorder: toRgba(inkRgb, isLight ? 0.10 : 0.09),
+        mixColors: [accent, hm3, hm2, hm1],
+        sealBorder: toRgba(accentRgb, isLight ? 0.54 : 0.48),
+        sealText: accent,
+        quoteBar: accent,
+        grainLight: !isLight,
+        swatch: [bg, textPrimary, accent],
+    };
+}
+
+// Register static fallback metadata for the 4th dynamic 'tavern' theme
+POSTER_THEMES.tavern = buildTavernPosterTheme(null);
+
 export const POSTER_THEME_LIST = [
+    POSTER_THEMES.tavern,
     POSTER_THEMES.obsidian,
     POSTER_THEMES.parchment,
     POSTER_THEMES.slate,
@@ -155,9 +278,20 @@ export const POSTER_THEME_LIST = [
 
 /**
  * Retrieve a poster theme by ID with obsidian fallback.
+ * When themeId === 'tavern', dynamically builds the theme from dynamicSource
+ * (or live SillyTavern DOM variables if running in a browser).
+ *
  * @param {string} themeId
+ * @param {object|null} [dynamicSource]
  */
-export function getPosterTheme(themeId) {
+export function getPosterTheme(themeId, dynamicSource = null) {
+    if (themeId === 'tavern') {
+        const source =
+            dynamicSource !== null && dynamicSource !== undefined
+                ? dynamicSource
+                : extractTavernRawPalette();
+        return buildTavernPosterTheme(source);
+    }
     return POSTER_THEMES[themeId] || POSTER_THEMES.obsidian;
 }
 
@@ -1615,10 +1749,11 @@ function pickHeroNumFontSize(text, maxColW) {
  * @param {object} payload
  * @param {string} [themeId='obsidian']
  * @param {HTMLImageElement|null} [avatarImage=null]
+ * @param {object|null} [dynamicThemeSource=null]
  * @returns {{ canvas: HTMLCanvasElement, layout: object }}
  */
-export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage = null) {
-    const theme = getPosterTheme(themeId);
+export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage = null, dynamicThemeSource = null) {
+    const theme = getPosterTheme(themeId, dynamicThemeSource);
     const canvas = document.createElement('canvas');
     const measureCtx = canvas.getContext('2d');
 
@@ -1910,7 +2045,12 @@ export async function generatePosterPng(targetAvatar, options = {}) {
             ? await loadAvatarImageSafely(payload.avatar)
             : null;
 
-    const { canvas, layout } = renderPosterToCanvas(payload, options.theme || 'obsidian', avatarImage);
+    const { canvas, layout } = renderPosterToCanvas(
+        payload,
+        options.theme || 'obsidian',
+        avatarImage,
+        options.tavernPalette ?? null,
+    );
     const dataUrl = canvas.toDataURL('image/png');
     const blob = await new Promise((resolve) => {
         if (typeof canvas.toBlob === 'function') {
