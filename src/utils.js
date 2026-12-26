@@ -294,6 +294,17 @@ export function toNonNegInt(v) {
 }
 
 /**
+ * Ensure a value is a finite signed integer (for manual calibration deltas).
+ * @param {unknown} v
+ * @returns {number}
+ */
+export function toSignedInt(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.trunc(n);
+}
+
+/**
  * Generate a short random identifier.
  * @returns {string}
  */

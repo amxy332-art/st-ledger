@@ -29,6 +29,8 @@ import {
     getStore,
     importLedgerData,
     onStoreChange,
+    resetCharacterManualAdjust,
+    setCharacterManualAdjust,
     updateSettings,
 } from './storage.js';
 import {
@@ -53,6 +55,7 @@ const state = {
     heatmapWeeks: 26, // 26 | 52
     branchAvatar: '',
     collapsedNodes: new Set(),
+    adjustAvatar: null,
     statusMessage: null, // { type: 'info' | 'success' | 'error', text: string }
     confirmClearUntil: 0,
     confirmTimer: null,
@@ -75,6 +78,9 @@ export function initUI() {
             updateHeaderSyncStatus();
             if (state.isOpen) {
                 renderModalBody();
+                if (state.adjustAvatar) {
+                    renderAdjustDialog();
+                }
             }
         });
 
@@ -88,7 +94,11 @@ export function initUI() {
 
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && state.isOpen) {
-                closeModal();
+                if (state.adjustAvatar) {
+                    closeAdjustDialog();
+                } else {
+                    closeModal();
+                }
             }
         });
 
@@ -189,6 +199,7 @@ function updateDrawerSummary() {
 export function openModal(tab) {
     if (tab) state.activeTab = tab;
     state.isOpen = true;
+    state.adjustAvatar = null;
     state.statusMessage = null;
     resetClearConfirmation();
 
@@ -199,6 +210,7 @@ export function openModal(tab) {
         updateHeaderSyncStatus();
         renderModalTabs();
         renderModalBody();
+        renderAdjustDialog();
     }
 }
 
@@ -207,7 +219,9 @@ export function openModal(tab) {
  */
 export function closeModal() {
     state.isOpen = false;
+    state.adjustAvatar = null;
     resetClearConfirmation();
+    renderAdjustDialog();
     const backdrop = document.getElementById(MODAL_ID);
     if (backdrop) {
         backdrop.classList.remove('st-ledger-open');
@@ -216,6 +230,7 @@ export function closeModal() {
 
 /**
  * Create the modal DOM skeleton once and attach it to document.body.
+ * Header and tab bar DOM are created once and never overwritten during tab switches or data updates.
  */
 function ensureModalShell() {
     if (document.getElementById(MODAL_ID)) return;
@@ -248,6 +263,7 @@ function ensureModalShell() {
             </nav>
 
             <main class="st-ledger-body" id="st-ledger-body"></main>
+            <div id="st-ledger-adjust-slot"></div>
         </div>
     `;
 
@@ -270,9 +286,13 @@ function ensureModalShell() {
         const tab = btn.getAttribute('data-tab');
         if (tab && tab !== state.activeTab) {
             state.activeTab = tab;
+            state.adjustAvatar = null;
             state.statusMessage = null;
             resetClearConfirmation();
             renderModalTabs();
+            renderAdjustDialog();
+            const bodyEl = document.getElementById('st-ledger-body');
+            if (bodyEl) bodyEl.scrollTop = 0;
             renderModalBody();
         }
     });
@@ -478,6 +498,7 @@ function renderOverviewTab(container) {
                                     <th class="st-ledger-col-num" title="历史聊天中的真实分叉点数">分支数</th>
                                     <th class="st-ledger-col-num" title="(Swipe + 刷新) / 正常生成">重 Roll 率</th>
                                     <th class="st-ledger-col-time">最近活跃</th>
+                                    <th class="st-ledger-col-action">操作</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -508,6 +529,15 @@ function renderOverviewTab(container) {
             renderOverviewTab(container);
         });
     }
+
+    container.querySelector('.st-ledger-table')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('.st-ledger-row-action-btn');
+        if (!btn) return;
+        const avatar = btn.getAttribute('data-adjust-avatar');
+        if (avatar) {
+            openAdjustDialog(avatar);
+        }
+    });
 }
 
 function sortCharacterRows(rows, sortBy) {
@@ -532,15 +562,44 @@ function sortCharacterRows(rows, sortBy) {
     return copy;
 }
 
+function buildAdjustTooltip(adj) {
+    if (!adj) return '';
+    const labels = [
+        ['userTurns', '用户'],
+        ['normal', '正常'],
+        ['swipe', 'Swipe'],
+        ['regenerate', '刷新'],
+        ['continue', '续写'],
+        ['effectiveFloors', '有效楼层'],
+    ];
+    const parts = [];
+    for (const [key, label] of labels) {
+        const delta = Number(adj[key]) || 0;
+        if (delta !== 0) {
+            parts.push(`${label} ${delta > 0 ? '+' : ''}${delta}`);
+        }
+    }
+    if (adj.note) {
+        parts.push(`备注：${adj.note}`);
+    }
+    return parts.join(' · ') || '已手动校准';
+}
+
 function renderCharacterRow(row) {
     const effectiveDisplay = row.effectiveFloors !== null ? formatNumber(row.effectiveFloors) : '—';
     const branchDisplay = row.branchCount !== null ? formatNumber(row.branchCount) : '—';
     const rerollDisplay = row.rerollRate !== null ? `${row.rerollRate.toFixed(2)}x` : '—';
+    const calibratedBadge = row.hasManualAdjust
+        ? `<span class="st-ledger-calibrated-tag" title="${escapeHtml(buildAdjustTooltip(row.manualAdjust))}">已校准</span>`
+        : '';
 
     return `
         <tr>
             <td class="st-ledger-col-char">
-                <div class="st-ledger-char-name">${escapeHtml(row.name)}</div>
+                <div class="st-ledger-char-title-row">
+                    <div class="st-ledger-char-name">${escapeHtml(row.name)}</div>
+                    ${calibratedBadge}
+                </div>
                 <div class="st-ledger-char-avatar" title="${escapeHtml(row.avatar)}">${escapeHtml(row.avatar)}</div>
             </td>
             <td class="st-ledger-col-num st-ledger-strong">${formatNumber(row.totalGenerations)}</td>
@@ -553,8 +612,161 @@ function renderCharacterRow(row) {
             <td class="st-ledger-col-num ${row.branchCount === null ? 'st-ledger-muted' : ''}">${branchDisplay}</td>
             <td class="st-ledger-col-num">${rerollDisplay}</td>
             <td class="st-ledger-col-time st-ledger-muted">${formatDateTime(row.lastActiveAt)}</td>
+            <td class="st-ledger-col-action">
+                <button
+                    type="button"
+                    class="st-ledger-row-action-btn"
+                    data-adjust-avatar="${escapeHtml(row.avatar)}"
+                    title="手动校准该角色的统计数值"
+                >校准</button>
+            </td>
         </tr>
     `;
+}
+
+function openAdjustDialog(avatar) {
+    state.adjustAvatar = avatar;
+    renderAdjustDialog();
+}
+
+function closeAdjustDialog() {
+    state.adjustAvatar = null;
+    renderAdjustDialog();
+}
+
+function renderAdjustDialog() {
+    const slot = document.getElementById('st-ledger-adjust-slot');
+    if (!slot) return;
+
+    if (!state.adjustAvatar) {
+        slot.innerHTML = '';
+        return;
+    }
+
+    const row = getMergedCharacterSummaries().find((r) => r.avatar === state.adjustAvatar);
+    if (!row) {
+        state.adjustAvatar = null;
+        slot.innerHTML = '';
+        return;
+    }
+
+    const fields = [
+        { key: 'userTurns', label: '用户轮次', auto: row.autoStats.userTurns, current: row.userTurns },
+        { key: 'normal', label: '正常回复', auto: row.autoStats.normal, current: row.normal },
+        { key: 'swipe', label: 'Swipe 生成', auto: row.autoStats.swipe, current: row.swipe },
+        { key: 'regenerate', label: '刷新重写', auto: row.autoStats.regenerate, current: row.regenerate },
+        { key: 'continue', label: '续写生成', auto: row.autoStats.continue, current: row.continue },
+        {
+            key: 'effectiveFloors',
+            label: '去重有效楼层',
+            auto: row.autoStats.effectiveFloors,
+            current: row.effectiveFloors ?? 0,
+        },
+    ];
+
+    slot.innerHTML = `
+        <div class="st-ledger-adjust-backdrop" id="st-ledger-adjust-backdrop">
+            <div class="st-ledger-adjust-dialog" role="dialog" aria-modal="true" aria-label="手动校准数据">
+                <div class="st-ledger-adjust-header">
+                    <div>
+                        <h3 class="st-ledger-section-title">校准角色数据 · ${escapeHtml(row.name)}</h3>
+                        <p class="st-ledger-section-desc">修改期望最终值后自动保存差值，未来新聊天与历史重扫不会覆盖校准结果。</p>
+                    </div>
+                    <button type="button" class="st-ledger-close-btn" id="st-ledger-adjust-close" aria-label="关闭校准">×</button>
+                </div>
+
+                <div class="st-ledger-adjust-body">
+                    <table class="st-ledger-adjust-grid">
+                        <thead>
+                            <tr>
+                                <th>统计维度</th>
+                                <th class="st-ledger-col-num">自动统计原值</th>
+                                <th class="st-ledger-col-num">当前最终值</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${fields
+                                .map(
+                                    (f) => `
+                                <tr>
+                                    <td>${f.label}</td>
+                                    <td class="st-ledger-col-num st-ledger-muted">${formatNumber(f.auto)}</td>
+                                    <td class="st-ledger-col-num">
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            step="1"
+                                            class="st-ledger-adjust-num-input"
+                                            data-adjust-key="${f.key}"
+                                            data-adjust-auto="${f.auto}"
+                                            value="${f.current}"
+                                        />
+                                    </td>
+                                </tr>
+                            `,
+                                )
+                                .join('')}
+                        </tbody>
+                    </table>
+
+                    <div class="st-ledger-adjust-note-wrap">
+                        <label class="st-ledger-select-label" for="st-ledger-adjust-note">校准备注（可选）</label>
+                        <input
+                            type="text"
+                            id="st-ledger-adjust-note"
+                            class="st-ledger-input st-ledger-adjust-note-input"
+                            maxlength="120"
+                            placeholder="例如：补录旧设备删除的聊天轮次"
+                            value="${escapeHtml(row.manualAdjust?.note || '')}"
+                        />
+                    </div>
+                </div>
+
+                <div class="st-ledger-adjust-footer">
+                    <button type="button" class="st-ledger-btn st-ledger-btn-danger" id="st-ledger-adjust-reset">
+                        重置为自动统计
+                    </button>
+                    <div class="st-ledger-actions-row">
+                        <button type="button" class="st-ledger-btn" id="st-ledger-adjust-cancel">取消</button>
+                        <button type="button" class="st-ledger-btn st-ledger-btn-primary" id="st-ledger-adjust-save">保存校准</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+
+    slot.querySelector('#st-ledger-adjust-backdrop')?.addEventListener('click', (e) => {
+        if (e.target.id === 'st-ledger-adjust-backdrop') {
+            closeAdjustDialog();
+        }
+    });
+    slot.querySelector('#st-ledger-adjust-close')?.addEventListener('click', closeAdjustDialog);
+    slot.querySelector('#st-ledger-adjust-cancel')?.addEventListener('click', closeAdjustDialog);
+
+    slot.querySelector('#st-ledger-adjust-reset')?.addEventListener('click', () => {
+        const avatar = state.adjustAvatar;
+        state.adjustAvatar = null;
+        resetCharacterManualAdjust(avatar);
+        renderAdjustDialog();
+    });
+
+    slot.querySelector('#st-ledger-adjust-save')?.addEventListener('click', () => {
+        const avatar = state.adjustAvatar;
+        const deltas = {};
+        slot.querySelectorAll('.st-ledger-adjust-num-input').forEach((input) => {
+            const key = input.getAttribute('data-adjust-key');
+            const autoVal = Number(input.getAttribute('data-adjust-auto')) || 0;
+            const rawVal = Number(input.value);
+            const targetVal = Number.isFinite(rawVal) && rawVal >= 0 ? Math.floor(rawVal) : autoVal;
+            deltas[key] = targetVal - autoVal;
+        });
+        const noteInput = slot.querySelector('#st-ledger-adjust-note');
+        deltas.note = noteInput ? noteInput.value.trim() : '';
+
+        state.adjustAvatar = null;
+        setCharacterManualAdjust(avatar, deltas);
+        renderAdjustDialog();
+    });
 }
 
 /* ============================================================================
@@ -1073,7 +1285,8 @@ function renderDataTab(container) {
                        </div>`
                     : `<div class="st-ledger-footnote">
                            最近全量/增量同步：${store.lastFullSyncAt > 0 ? formatDateTime(store.lastFullSyncAt) : '尚未执行'}
-                       </div>`
+                       </div>
+                       ${renderScanDiagnosticsHtml(store.lastScanDiagnostics)}`
             }
         </section>
 

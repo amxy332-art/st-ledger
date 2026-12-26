@@ -12,6 +12,7 @@ import {
     mergeSessionIntervals,
 } from '../src/analytics.js';
 import {
+    SCAN_ALGO_VERSION,
     analyzeCharacterChats,
     scanAllCharacters,
     scanSingleCharacter,
@@ -24,7 +25,9 @@ import {
     importLedgerData,
     recordGeneration,
     recordUserMessage,
+    resetCharacterManualAdjust,
     saveCharacterScanResult,
+    setCharacterManualAdjust,
 } from '../src/storage.js';
 import { parseSTDate, stripJsonlExt, toLocalDateKey } from '../src/utils.js';
 
@@ -492,4 +495,211 @@ test('6. Static checks: manifest.json and strict .st-ledger- CSS class isolation
     const classMatches = cssWithoutComments.match(/\.[a-zA-Z_-][a-zA-Z0-9_-]*/g) || [];
     const nonPrefixed = classMatches.filter((c) => !c.startsWith('.st-ledger-'));
     assert.deepEqual(nonPrefixed, [], `Found non-prefixed CSS classes: ${nonPrefixed.join(', ')}`);
+});
+
+test('7. Long common prefix anti-collision: 35 undated floors with identical 100+ char prefix count as exactly 35', () => {
+    setupMockSTContext([{ avatar: 'TemplateChar.png', name: 'TemplateChar' }]);
+
+    const sharedPrefix =
+        '<div class="status-bar"><span class="hp">HP: 100/100</span><span class="loc">Location: Old Tavern Main Hall</span></div><thinking>Thinking about the scene carefully...</thinking> ';
+    assert.ok(sharedPrefix.length > 100);
+
+    const messages = [
+        { user_name: 'User', character_name: 'TemplateChar', chat_metadata: {} },
+        { is_user: false, mes: `${sharedPrefix}Opening greeting F0` },
+    ];
+
+    // 35 conversation floors (F1..F35), ALL without send_date, ALL sharing identical >100-char prefix
+    for (let f = 1; f <= 35; f++) {
+        messages.push({
+            is_user: f % 2 === 1,
+            // No send_date at all
+            mes: `${sharedPrefix}Unique body content for floor number ${f}.`,
+        });
+    }
+
+    const analyzed = analyzeCharacterChats([
+        { fileName: 'long_template_chat.jsonl', messages },
+    ]);
+
+    assert.equal(analyzed.effectiveFloors, 35, 'All 35 floors must be preserved without collapsing');
+    assert.equal(analyzed.effectiveUserFloors, 18);
+    assert.equal(analyzed.effectiveAiFloors, 17);
+    assert.equal(analyzed.scannedUndated.userTurns, 18);
+    assert.equal(analyzed.scannedUndated.normal, 17);
+
+    // Save into store and verify Overview summary includes all 35 undated floors
+    saveCharacterScanResult('TemplateChar.png', 'TemplateChar', {
+        ...analyzed,
+        scannedAt: Date.now(),
+        scanAlgoVersion: SCAN_ALGO_VERSION,
+        fileManifest: { 'long_template_chat.jsonl': { fileSize: 9999, lastMes: '', scannedAt: Date.now() } },
+    });
+
+    const summary = getMergedCharacterSummaries().find((r) => r.avatar === 'TemplateChar.png');
+    assert.ok(summary);
+    assert.equal(summary.effectiveFloors, 35);
+    assert.equal(summary.userTurns, 18);
+    assert.equal(summary.normal, 17);
+    assert.equal(summary.totalGenerations, 17);
+});
+
+test('8. Manual calibration survives rescan + live updates, clamps at 0, resets, and round-trips via JSON backup', () => {
+    setupMockSTContext([{ avatar: 'Calib.png', name: 'Calib' }]);
+    const now = new Date(2026, 11, 26, 16, 0, 0).getTime();
+
+    // Initial live: 2 user, 2 normal
+    recordUserMessage('Calib.png', 'Calib', now);
+    recordGeneration('Calib.png', 'Calib', 'normal', now + 1000);
+    recordUserMessage('Calib.png', 'Calib', now + 2000);
+    recordGeneration('Calib.png', 'Calib', 'normal', now + 3000);
+
+    // User calibrates: wants normal = 12 (+10), swipe = 5 (+5), userTurns = 0 (-2, or even -10 clamps at 0), effectiveFloors = 20 (+20)
+    setCharacterManualAdjust('Calib.png', {
+        userTurns: -10,
+        normal: 10,
+        swipe: 5,
+        regenerate: 0,
+        continue: 0,
+        effectiveFloors: 20,
+        note: '补录旧设备记录',
+    });
+
+    let row = getMergedCharacterSummaries().find((r) => r.avatar === 'Calib.png');
+    assert.equal(row.hasManualAdjust, true);
+    assert.equal(row.userTurns, 0, 'Clamped at 0 instead of negative');
+    assert.equal(row.normal, 12);
+    assert.equal(row.swipe, 5);
+    assert.equal(row.totalGenerations, 17);
+    assert.equal(row.effectiveFloors, 20);
+    assert.equal(row.manualAdjust.note, '补录旧设备记录');
+
+    // Now simulate a history rescan (adds 3 normal, 3 userTurns from yesterday) + 1 new live normal today
+    saveCharacterScanResult('Calib.png', 'Calib', {
+        effectiveFloors: 6,
+        effectiveUserFloors: 3,
+        effectiveAiFloors: 3,
+        effectiveSwipes: 0,
+        totalRawFloors: 6,
+        chatCount: 1,
+        branchCount: 0,
+        scannedAt: now + 5000,
+        scanAlgoVersion: SCAN_ALGO_VERSION,
+        scannedDaily: {
+            '2026-12-25': { userTurns: 3, normal: 3, swipe: 0, hours: { '12': 6 } },
+        },
+        scannedUndated: { userTurns: 0, normal: 0, swipe: 0 },
+        scannedSessions: [],
+        branchTree: { roots: [], stats: { chatCount: 1, effectiveFloors: 6, totalRawFloors: 6, savedFloors: 0, branchPoints: 0 } },
+        fileManifest: { 'c.jsonl': { fileSize: 500, lastMes: '2026-12-25', scannedAt: now + 5000 } },
+    });
+    recordGeneration('Calib.png', 'Calib', 'normal', now + 6000);
+
+    row = getMergedCharacterSummaries().find((r) => r.avatar === 'Calib.png');
+    // Auto normal = 3 (live today) + 3 (scanned yesterday) = 6 -> +10 delta = 16
+    assert.equal(row.autoStats.normal, 6);
+    assert.equal(row.normal, 16, 'Manual delta must survive rescan and stack with new live events');
+    // Auto effectiveFloors = 6 -> +20 delta = 26
+    assert.equal(row.effectiveFloors, 26);
+
+    // Export -> clear -> import: manualAdjust must be preserved
+    const backup = JSON.stringify(exportLedgerData());
+    clearLedgerData();
+    importLedgerData(backup);
+    row = getMergedCharacterSummaries().find((r) => r.avatar === 'Calib.png');
+    assert.equal(row.hasManualAdjust, true);
+    assert.equal(row.normal, 16);
+    assert.equal(row.manualAdjust.note, '补录旧设备记录');
+
+    // Reset calibration restores auto stats
+    resetCharacterManualAdjust('Calib.png');
+    row = getMergedCharacterSummaries().find((r) => r.avatar === 'Calib.png');
+    assert.equal(row.hasManualAdjust, false);
+    assert.equal(row.normal, 6);
+    assert.equal(row.effectiveFloors, 6);
+});
+
+test('9. SCAN_ALGO_VERSION bump forces automatic rescan on old manifest and records per-file failure diagnostics', async () => {
+    const chars = [{ avatar: 'Upgrade.png', name: 'Upgrade' }];
+    setupMockSTContext(chars);
+
+    // Seed an old v1 cached scan with identical manifest
+    const oldManifest = {
+        'ok_chat.jsonl': { fileSize: 1000, lastMes: '2026-12-20', scannedAt: 1700000000000 },
+        'broken_chat.jsonl': { fileSize: 500, lastMes: '2026-12-20', scannedAt: 1700000000000 },
+    };
+    saveCharacterScanResult('Upgrade.png', 'Upgrade', {
+        effectiveFloors: 2, // Old buggy v1 count
+        effectiveUserFloors: 1,
+        effectiveAiFloors: 1,
+        effectiveSwipes: 0,
+        totalRawFloors: 2,
+        chatCount: 2,
+        branchCount: 0,
+        scannedAt: 1700000000000,
+        scanAlgoVersion: 1, // Outdated version (< SCAN_ALGO_VERSION)
+        scannedDaily: {},
+        scannedUndated: { userTurns: 1, normal: 1, swipe: 0 },
+        scannedSessions: [],
+        branchTree: null,
+        fileManifest: oldManifest,
+    });
+
+    let getChatCalls = 0;
+    const mockFetch = async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (url === '/api/characters/chats') {
+            return {
+                ok: true,
+                json: async () => [
+                    { file_name: 'ok_chat.jsonl', file_size: 1000, last_mes: '2026-12-20' },
+                    { file_name: 'broken_chat.jsonl', file_size: 500, last_mes: '2026-12-20' },
+                ],
+            };
+        }
+        if (url === '/api/chats/get') {
+            getChatCalls += 1;
+            if (body.file_name === 'broken_chat') {
+                return { ok: false, status: 500 };
+            }
+            return {
+                ok: true,
+                json: async () => [
+                    { user_name: 'User', character_name: 'Upgrade', chat_metadata: {} },
+                    { is_user: true, mes: 'Msg 1' },
+                    { is_user: false, mes: 'Reply 1' },
+                    { is_user: true, mes: 'Msg 2' },
+                    { is_user: false, mes: 'Reply 2' },
+                ],
+            };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    // Incremental scan (force: false) MUST rescan because scanAlgoVersion (1) < SCAN_ALGO_VERSION (2)
+    const run = await scanAllCharacters({
+        force: false,
+        listDelayMs: 0,
+        chatDelayMs: 0,
+        fetchImpl: mockFetch,
+        characters: chars,
+    });
+
+    assert.equal(run.scannedCount, 1, 'Outdated algo version must trigger automatic rescan');
+    assert.equal(getChatCalls, 2);
+    assert.equal(run.totalFiles, 2);
+    assert.equal(run.succeededFiles, 1);
+    assert.equal(run.failedFiles.length, 1);
+    assert.equal(run.failedFiles[0].fileName, 'broken_chat.jsonl');
+
+    // Diagnostics persisted in store
+    const diag = getStore().lastScanDiagnostics;
+    assert.ok(diag);
+    assert.equal(diag.succeededFiles, 1);
+    assert.equal(diag.failedFiles.length, 1);
+
+    // Character updated to new algo version and accurate count (4 floors from ok_chat)
+    const entry = getStore().characters['Upgrade.png'];
+    assert.equal(entry.scannedSummary.scanAlgoVersion, SCAN_ALGO_VERSION);
+    assert.equal(entry.scannedSummary.effectiveFloors, 4);
 });

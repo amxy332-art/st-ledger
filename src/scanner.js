@@ -8,6 +8,7 @@ import {
     getStore,
     markFullSyncCompleted,
     saveCharacterScanResult,
+    saveScanDiagnostics,
 } from './storage.js';
 import {
     SESSION_GAP_MS,
@@ -22,6 +23,7 @@ import {
 } from './utils.js';
 
 export const SCANNER_PHASE = 2;
+export const SCAN_ALGO_VERSION = 2;
 
 const DEFAULT_LIST_DELAY_MS = 60;
 const DEFAULT_CHAT_DELAY_MS = 80;
@@ -179,14 +181,22 @@ export function buildFileManifest(chatList, scannedAt = Date.now()) {
 
 /**
  * Determine whether a character's chat file list is completely unchanged
- * compared to the stored fileManifest.
+ * compared to the stored fileManifest AND was scanned with the current algorithm version.
  * @param {object} oldManifest
  * @param {object} newManifest
  * @param {number} lastScannedAt
+ * @param {number} [storedAlgoVersion=0]
  * @returns {boolean}
  */
-export function isManifestUnchanged(oldManifest, newManifest, lastScannedAt = 0) {
+export function isManifestUnchanged(
+    oldManifest,
+    newManifest,
+    lastScannedAt = 0,
+    storedAlgoVersion = 0,
+) {
     if (!lastScannedAt || lastScannedAt <= 0) return false;
+    if ((Number(storedAlgoVersion) || 0) < SCAN_ALGO_VERSION) return false;
+
     const oldKeys = Object.keys(oldManifest || {});
     const newKeys = Object.keys(newManifest || {});
     if (oldKeys.length !== newKeys.length) return false;
@@ -242,16 +252,31 @@ export function compressTimestampsToSessions(timestamps) {
 }
 
 /**
- * Pure core analyzer: deduplicates messages & swipes across all chat files of a character,
- * builds daily/hourly buckets, sessions, and a compressed branch Trie.
+ * Build a collision-resistant full-text fingerprint anchored to floor index and role.
+ * Never truncates message text, preventing collisions on shared status bar / template prefixes.
+ * @param {number} floor
+ * @param {boolean} isUser
+ * @param {string} normText
+ * @returns {string}
+ */
+export function buildMessageFingerprint(floor, isUser, normText) {
+    const contentSig = `${normText.length}:${fnv1aHash(normText)}`;
+    return fnv1aHash(`F${floor}|${isUser ? 'U' : 'A'}|${contentSig}`);
+}
+
+/**
+ * Pure core analyzer: deduplicates messages & swipes strictly ACROSS branched chat files
+ * (never deduplicating distinct floors within the same file), builds daily/hourly buckets,
+ * sessions, and a compressed branch Trie.
  * All raw hashes remain strictly in memory and are discarded on return.
  *
  * @param {Array<{ fileName: string, lastMes?: string|number, messages: Array<object> }>} chatRecords
  * @returns {object}
  */
 export function analyzeCharacterChats(chatRecords) {
-    const seenMessageFps = new Set();
-    const seenSwipeFps = new Set();
+    // Only contains fingerprints from PREVIOUSLY processed chat files (guarantees zero intra-file dedup)
+    const seenAcrossFiles = new Set();
+    const seenSwipesAcrossFiles = new Set();
     const dedupTimestamps = [];
     const scannedDaily = {};
     const scannedUndated = { userTurns: 0, normal: 0, swipe: 0 };
@@ -300,6 +325,8 @@ export function analyzeCharacterChats(chatRecords) {
 
         const hasGreeting = !cleaned[0].is_user;
         const sequence = [];
+        const fileMessageFps = [];
+        const fileSwipeFps = [];
         let chatLastTs = parseSTDate(record.lastMes) || 0;
         let chatNonGreetingFloors = 0;
 
@@ -320,8 +347,7 @@ export function analyzeCharacterChats(chatRecords) {
                     ? msg.swipes[0]
                     : msg.mes || '';
             const normText = normalizeText(baseText);
-            const normDate = parsedTs ? String(parsedTs) : '';
-            const fp = fnv1aHash(`${normDate}|${isUser ? 'U' : 'A'}|${normText.slice(0, 80)}`);
+            const fp = buildMessageFingerprint(floor, isUser, normText);
 
             const preview = normText.length > 28 ? `${normText.slice(0, 28)}…` : normText;
             sequence.push({
@@ -340,10 +366,10 @@ export function analyzeCharacterChats(chatRecords) {
 
             totalRawFloors += 1;
             chatNonGreetingFloors += 1;
+            fileMessageFps.push(fp);
 
-            // Deduplicate message across branched files
-            if (!seenMessageFps.has(fp)) {
-                seenMessageFps.add(fp);
+            // Strictly cross-file deduplication: only skip if already seen in an EARLIER file
+            if (!seenAcrossFiles.has(fp)) {
                 if (isUser) {
                     effectiveUserFloors += 1;
                     if (parsedTs) {
@@ -361,15 +387,17 @@ export function analyzeCharacterChats(chatRecords) {
                 }
             }
 
-            // Deduplicate swipes (index 1..n-1) on non-greeting AI messages
+            // Deduplicate swipes (index 1..n-1) on non-greeting AI messages using full text + length + floor
             if (!isUser && Array.isArray(msg.swipes) && msg.swipes.length > 1) {
-                const swipeAnchor = normDate || `F${floor}`;
+                const seenInThisMsg = new Set();
                 for (let sIdx = 1; sIdx < msg.swipes.length; sIdx++) {
                     const swipeText = normalizeText(msg.swipes[sIdx]);
                     if (!swipeText) continue;
-                    const swipeFp = fnv1aHash(`${swipeAnchor}|S|${swipeText.slice(0, 80)}`);
-                    if (seenSwipeFps.has(swipeFp)) continue;
-                    seenSwipeFps.add(swipeFp);
+                    const swipeSig = `${swipeText.length}:${fnv1aHash(swipeText)}`;
+                    const swipeFp = fnv1aHash(`F${floor}|S|${swipeSig}`);
+                    if (seenInThisMsg.has(swipeFp) || seenSwipesAcrossFiles.has(swipeFp)) continue;
+                    seenInThisMsg.add(swipeFp);
+                    fileSwipeFps.push(swipeFp);
                     effectiveSwipes += 1;
 
                     const swipeInfoTs = parseSTDate(msg.swipe_info?.[sIdx]?.send_date);
@@ -382,6 +410,10 @@ export function analyzeCharacterChats(chatRecords) {
                 }
             }
         }
+
+        // Commit this file's fingerprints into cross-file sets AFTER processing the entire file
+        for (const fp of fileMessageFps) seenAcrossFiles.add(fp);
+        for (const sfp of fileSwipeFps) seenSwipesAcrossFiles.add(sfp);
 
         if (chatLastTs > maxLastActiveAt) {
             maxLastActiveAt = chatLastTs;
@@ -562,10 +594,10 @@ export function buildCompressedBranchTree(chatSequences, totalRawFloors = 0, eff
 }
 
 /**
- * Scan a single character with optional incremental manifest skip.
+ * Scan a single character with optional incremental manifest skip and per-file error diagnostics.
  * @param {{ avatar: string, name: string }} character
  * @param {object} [opts]
- * @returns {Promise<{ skipped: boolean, avatar: string, result?: object }>}
+ * @returns {Promise<{ skipped: boolean, avatar: string, totalFiles?: number, succeededFiles?: number, failedFiles?: Array<object>, result?: object }>}
  */
 export async function scanSingleCharacter(character, opts = {}) {
     const {
@@ -578,7 +610,7 @@ export async function scanSingleCharacter(character, opts = {}) {
 
     const avatar = character?.avatar;
     const name = character?.name || avatar;
-    if (!avatar) return { skipped: true, avatar: '' };
+    if (!avatar) return { skipped: true, avatar: '', totalFiles: 0, succeededFiles: 0, failedFiles: [] };
 
     const chatList = await fetchCharacterChats(avatar, { fetchImpl, headers });
     const now = Date.now();
@@ -588,26 +620,55 @@ export async function scanSingleCharacter(character, opts = {}) {
     const existing = store.characters[avatar];
     const oldManifest = existing?.fileManifest || {};
     const lastScannedAt = existing?.scannedSummary?.lastScannedAt || 0;
+    const storedAlgoVersion = existing?.scannedSummary?.scanAlgoVersion || 0;
 
-    if (!force && isManifestUnchanged(oldManifest, nextManifest, lastScannedAt)) {
-        return { skipped: true, avatar };
+    if (!force && isManifestUnchanged(oldManifest, nextManifest, lastScannedAt, storedAlgoVersion)) {
+        return {
+            skipped: true,
+            avatar,
+            totalFiles: chatList.length,
+            succeededFiles: chatList.length,
+            failedFiles: [],
+        };
     }
 
     const chatRecords = [];
+    const failedFiles = [];
+    const succeededManifest = {};
+
     for (let i = 0; i < chatList.length; i++) {
         if (checkCancelled()) {
-            return { skipped: true, cancelled: true, avatar };
+            return {
+                skipped: true,
+                cancelled: true,
+                avatar,
+                totalFiles: chatList.length,
+                succeededFiles: chatRecords.length,
+                failedFiles,
+            };
         }
         const item = chatList[i];
-        const messages = await fetchChatMessages(name, avatar, item.file_name, {
-            fetchImpl,
-            headers,
-        });
-        chatRecords.push({
-            fileName: item.file_name,
-            lastMes: item.last_mes,
-            messages,
-        });
+        try {
+            const messages = await fetchChatMessages(name, avatar, item.file_name, {
+                fetchImpl,
+                headers,
+            });
+            chatRecords.push({
+                fileName: item.file_name,
+                lastMes: item.last_mes,
+                messages,
+            });
+            succeededManifest[String(item.file_name)] = nextManifest[String(item.file_name)];
+        } catch (err) {
+            const reason = err?.message || String(err);
+            console.warn(`[st-ledger] Failed fetching chat "${item.file_name}" for ${avatar}:`, reason);
+            failedFiles.push({
+                avatar,
+                charName: name,
+                fileName: String(item.file_name),
+                error: reason,
+            });
+        }
 
         if (chatDelayMs > 0 && i < chatList.length - 1) {
             await sleep(chatDelayMs);
@@ -615,18 +676,34 @@ export async function scanSingleCharacter(character, opts = {}) {
     }
 
     if (checkCancelled()) {
-        return { skipped: true, cancelled: true, avatar };
+        return {
+            skipped: true,
+            cancelled: true,
+            avatar,
+            totalFiles: chatList.length,
+            succeededFiles: chatRecords.length,
+            failedFiles,
+        };
     }
 
     const analyzed = analyzeCharacterChats(chatRecords);
     const payload = {
         ...analyzed,
         scannedAt: now,
-        fileManifest: nextManifest,
+        scanAlgoVersion: SCAN_ALGO_VERSION,
+        // Only record successfully fetched files in manifest so failed files retry on next incremental scan
+        fileManifest: succeededManifest,
     };
 
     saveCharacterScanResult(avatar, name, payload);
-    return { skipped: false, avatar, result: payload };
+    return {
+        skipped: false,
+        avatar,
+        totalFiles: chatList.length,
+        succeededFiles: chatRecords.length,
+        failedFiles,
+        result: payload,
+    };
 }
 
 /**
@@ -668,11 +745,32 @@ export async function scanCharacterWithLock(targetCharacter = null, opts = {}) {
         } else {
             scanState.scannedCount = 1;
         }
+        const failedFiles = res.failedFiles || [];
+        scanState.errorCount = failedFiles.length;
+        saveScanDiagnostics({
+            scannedAt: Date.now(),
+            totalFiles: res.totalFiles || 0,
+            succeededFiles: res.succeededFiles || 0,
+            failedFiles,
+        });
         scanState.lastCompletedAt = Date.now();
         scanState.lastSummary = res;
         return res;
     } catch (err) {
         scanState.errorCount = 1;
+        saveScanDiagnostics({
+            scannedAt: Date.now(),
+            totalFiles: 0,
+            succeededFiles: 0,
+            failedFiles: [
+                {
+                    avatar: char.avatar,
+                    charName: char.name || char.avatar,
+                    fileName: '(聊天列表)',
+                    error: err?.message || String(err),
+                },
+            ],
+        });
         throw err;
     } finally {
         scanState.running = false;
@@ -683,7 +781,7 @@ export async function scanCharacterWithLock(targetCharacter = null, opts = {}) {
 
 /**
  * Scan all characters serially with polite rate limiting, incremental manifest skip,
- * global mutex protection, and cancellation support.
+ * global mutex protection, per-file diagnostics, and cancellation support.
  * @param {object} [opts]
  */
 export async function scanAllCharacters(opts = {}) {
@@ -721,6 +819,10 @@ export async function scanAllCharacters(opts = {}) {
     scanState.errorCount = 0;
     emitProgress();
 
+    let totalFiles = 0;
+    let succeededFiles = 0;
+    const allFailedFiles = [];
+
     try {
         for (let i = 0; i < validChars.length; i++) {
             if (scanState.cancelled) break;
@@ -739,14 +841,27 @@ export async function scanAllCharacters(opts = {}) {
                     checkCancelled: () => scanState.cancelled,
                 });
                 if (res.cancelled) break;
+                totalFiles += res.totalFiles || 0;
+                succeededFiles += res.succeededFiles || 0;
+                if (Array.isArray(res.failedFiles) && res.failedFiles.length > 0) {
+                    allFailedFiles.push(...res.failedFiles);
+                    scanState.errorCount += res.failedFiles.length;
+                }
                 if (res.skipped) {
                     scanState.skippedCount += 1;
                 } else {
                     scanState.scannedCount += 1;
                 }
             } catch (err) {
+                const reason = err?.message || String(err);
                 scanState.errorCount += 1;
-                console.warn(`[st-ledger] Failed scanning ${char.avatar}:`, err);
+                allFailedFiles.push({
+                    avatar: char.avatar,
+                    charName: char.name || char.avatar,
+                    fileName: '(聊天列表)',
+                    error: reason,
+                });
+                console.warn(`[st-ledger] Failed scanning ${char.avatar}:`, reason);
             }
 
             if (listDelayMs > 0 && i < validChars.length - 1 && !scanState.cancelled) {
@@ -755,6 +870,13 @@ export async function scanAllCharacters(opts = {}) {
         }
 
         const completedAt = Date.now();
+        saveScanDiagnostics({
+            scannedAt: completedAt,
+            totalFiles,
+            succeededFiles,
+            failedFiles: allFailedFiles,
+        });
+
         if (!scanState.cancelled) {
             scanState.lastCompletedAt = completedAt;
             markFullSyncCompleted(completedAt);
@@ -766,6 +888,9 @@ export async function scanAllCharacters(opts = {}) {
             scannedCount: scanState.scannedCount,
             skippedCount: scanState.skippedCount,
             errorCount: scanState.errorCount,
+            totalFiles,
+            succeededFiles,
+            failedFiles: allFailedFiles,
             completedAt,
         };
         scanState.lastSummary = summary;

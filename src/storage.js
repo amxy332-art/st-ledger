@@ -13,10 +13,12 @@ import {
     toLocalDateKey,
     toLocalHourKey,
     toNonNegInt,
+    toSignedInt,
 } from './utils.js';
 
 const GENERATION_TYPES = ['normal', 'swipe', 'regenerate', 'continue'];
 const MAX_STORED_SESSIONS_PER_CHAR = 2000;
+const MAX_DIAGNOSTIC_ERRORS = 50;
 
 /** @type {Set<Function>} */
 const changeListeners = new Set();
@@ -43,6 +45,7 @@ export function createEmptyStore() {
         createdAt: Date.now(),
         updatedAt: Date.now(),
         lastFullSyncAt: 0,
+        lastScanDiagnostics: null,
         settings: createDefaultSettings(),
         characters: {},
     };
@@ -61,6 +64,22 @@ export function createEmptyScannedSummary() {
         chatCount: 0,
         branchCount: 0,
         lastScannedAt: 0,
+        scanAlgoVersion: 0,
+    };
+}
+
+/**
+ * Create a fresh manual calibration adjustment object (all zero deltas).
+ */
+export function createEmptyManualAdjust() {
+    return {
+        userTurns: 0,
+        normal: 0,
+        swipe: 0,
+        regenerate: 0,
+        continue: 0,
+        effectiveFloors: 0,
+        note: '',
     };
 }
 
@@ -106,6 +125,8 @@ export function createCharacterEntry(avatar, name = '') {
         scannedSessions: [],
         branchTree: null,
         fileManifest: {},
+        // Manual calibration deltas (immune to rescan / live updates)
+        manualAdjust: createEmptyManualAdjust(),
     };
 }
 
@@ -219,6 +240,25 @@ function normalizeStore(raw) {
                 : defaults.autoScanOnStartup,
     };
 
+    if (store.lastScanDiagnostics && typeof store.lastScanDiagnostics === 'object') {
+        const d = store.lastScanDiagnostics;
+        store.lastScanDiagnostics = {
+            scannedAt: toNonNegInt(d.scannedAt),
+            totalFiles: toNonNegInt(d.totalFiles),
+            succeededFiles: toNonNegInt(d.succeededFiles),
+            failedFiles: Array.isArray(d.failedFiles)
+                ? d.failedFiles.slice(0, MAX_DIAGNOSTIC_ERRORS).map((f) => ({
+                      avatar: String(f?.avatar || ''),
+                      charName: String(f?.charName || ''),
+                      fileName: String(f?.fileName || ''),
+                      error: String(f?.error || ''),
+                  }))
+                : [],
+        };
+    } else {
+        store.lastScanDiagnostics = null;
+    }
+
     if (!store.characters || typeof store.characters !== 'object' || Array.isArray(store.characters)) {
         store.characters = {};
     }
@@ -232,6 +272,41 @@ function normalizeStore(raw) {
     }
 
     return store;
+}
+
+/**
+ * Normalize manualAdjust object (signed deltas + optional short note).
+ * @param {any} rawAdjust
+ */
+function normalizeManualAdjust(rawAdjust) {
+    const base = createEmptyManualAdjust();
+    if (!rawAdjust || typeof rawAdjust !== 'object') return base;
+    return {
+        userTurns: toSignedInt(rawAdjust.userTurns),
+        normal: toSignedInt(rawAdjust.normal),
+        swipe: toSignedInt(rawAdjust.swipe),
+        regenerate: toSignedInt(rawAdjust.regenerate),
+        continue: toSignedInt(rawAdjust.continue),
+        effectiveFloors: toSignedInt(rawAdjust.effectiveFloors),
+        note: typeof rawAdjust.note === 'string' ? rawAdjust.note.trim().slice(0, 120) : '',
+    };
+}
+
+/**
+ * Check whether a manualAdjust object has any non-zero calibration or note.
+ * @param {object} adj
+ */
+export function hasManualAdjustValues(adj) {
+    if (!adj || typeof adj !== 'object') return false;
+    return (
+        adj.userTurns !== 0 ||
+        adj.normal !== 0 ||
+        adj.swipe !== 0 ||
+        adj.regenerate !== 0 ||
+        adj.continue !== 0 ||
+        adj.effectiveFloors !== 0 ||
+        Boolean(adj.note && adj.note.trim())
+    );
 }
 
 /**
@@ -292,6 +367,7 @@ function normalizeCharacterEntry(avatar, entry) {
         chatCount: toNonNegInt(rawSummary.chatCount),
         branchCount: toNonNegInt(rawSummary.branchCount),
         lastScannedAt: toNonNegInt(rawSummary.lastScannedAt),
+        scanAlgoVersion: toNonNegInt(rawSummary.scanAlgoVersion),
     };
 
     // 5. Phase 2 scannedDaily
@@ -331,6 +407,9 @@ function normalizeCharacterEntry(avatar, entry) {
               : null;
     base.branchTree = rawTree;
     base.fileManifest = normalizeFileManifest(entry?.fileManifest);
+
+    // 9. Manual calibration adjustments
+    base.manualAdjust = normalizeManualAdjust(entry?.manualAdjust);
 
     // Keep legacy scanned synced
     base.scanned = {
@@ -541,6 +620,7 @@ export function saveCharacterScanResult(avatar, name, scanResult) {
         chatCount: toNonNegInt(scanResult.chatCount),
         branchCount: toNonNegInt(scanResult.branchCount),
         lastScannedAt: now,
+        scanAlgoVersion: toNonNegInt(scanResult.scanAlgoVersion),
     };
 
     charEntry.scannedDaily = scanResult.scannedDaily || {};
@@ -564,10 +644,54 @@ export function saveCharacterScanResult(avatar, name, scanResult) {
         branchTree: charEntry.branchTree,
     };
 
-    if (scanResult.lastActiveAt && scanResult.lastActiveAt > charEntry.live.lastActiveAt) {
-        // Keep live.lastActiveAt untouched; UI/analytics computes max(live.lastActiveAt, scanned lastActive)
-    }
+    saveStore();
+}
 
+/**
+ * Update a character's manual calibration deltas (never overwritten by rescans or live events).
+ * @param {string} avatar
+ * @param {object} adjust
+ */
+export function setCharacterManualAdjust(avatar, adjust) {
+    if (!avatar) return null;
+    const charEntry = ensureCharacter(avatar);
+    charEntry.manualAdjust = normalizeManualAdjust(adjust);
+    saveStore();
+    return charEntry.manualAdjust;
+}
+
+/**
+ * Reset a character's manual calibration deltas back to 0.
+ * @param {string} avatar
+ */
+export function resetCharacterManualAdjust(avatar) {
+    if (!avatar) return null;
+    const store = getStore();
+    if (!store.characters[avatar]) return null;
+    store.characters[avatar].manualAdjust = createEmptyManualAdjust();
+    saveStore();
+    return store.characters[avatar].manualAdjust;
+}
+
+/**
+ * Persist lightweight diagnostics from the most recent scan run.
+ * @param {{ scannedAt?: number, totalFiles: number, succeededFiles: number, failedFiles: Array<object> }} diag
+ */
+export function saveScanDiagnostics(diag) {
+    const store = getStore();
+    store.lastScanDiagnostics = {
+        scannedAt: toNonNegInt(diag?.scannedAt || Date.now()),
+        totalFiles: toNonNegInt(diag?.totalFiles),
+        succeededFiles: toNonNegInt(diag?.succeededFiles),
+        failedFiles: Array.isArray(diag?.failedFiles)
+            ? diag.failedFiles.slice(0, MAX_DIAGNOSTIC_ERRORS).map((f) => ({
+                  avatar: String(f?.avatar || ''),
+                  charName: String(f?.charName || ''),
+                  fileName: String(f?.fileName || ''),
+                  error: String(f?.error || ''),
+              }))
+            : [],
+    };
     saveStore();
 }
 
@@ -734,11 +858,13 @@ export function importLedgerData(input) {
         existing.live.userTurns = Math.max(existing.live.userTurns, incoming.live.userTurns, dailySums.userTurns);
         existing.live.lastActiveAt = Math.max(existing.live.lastActiveAt, incoming.live.lastActiveAt);
 
-        // 4. Merge Phase 2 scan snapshot (adopt fresher full scan snapshot, or higher effectiveFloors on tie)
+        // 4. Merge Phase 2 scan snapshot (prefer higher algo version, then fresher scan, then higher floors)
         const takeIncomingScan =
-            incoming.scannedSummary.lastScannedAt > existing.scannedSummary.lastScannedAt ||
-            (incoming.scannedSummary.lastScannedAt === existing.scannedSummary.lastScannedAt &&
-                incoming.scannedSummary.effectiveFloors > existing.scannedSummary.effectiveFloors);
+            incoming.scannedSummary.scanAlgoVersion > existing.scannedSummary.scanAlgoVersion ||
+            (incoming.scannedSummary.scanAlgoVersion === existing.scannedSummary.scanAlgoVersion &&
+                (incoming.scannedSummary.lastScannedAt > existing.scannedSummary.lastScannedAt ||
+                    (incoming.scannedSummary.lastScannedAt === existing.scannedSummary.lastScannedAt &&
+                        incoming.scannedSummary.effectiveFloors > existing.scannedSummary.effectiveFloors)));
 
         if (takeIncomingScan) {
             existing.scannedSummary = incoming.scannedSummary;
@@ -748,6 +874,13 @@ export function importLedgerData(input) {
             existing.branchTree = incoming.branchTree;
             existing.fileManifest = incoming.fileManifest;
             existing.scanned = incoming.scanned;
+        }
+
+        // 5. Preserve manual calibration adjustments (adopt incoming if local has none, or if incoming store is newer and has calibration)
+        const incomingHasAdj = hasManualAdjustValues(incoming.manualAdjust);
+        const existingHasAdj = hasManualAdjustValues(existing.manualAdjust);
+        if (incomingHasAdj && (!existingHasAdj || incomingStore.updatedAt > store.updatedAt)) {
+            existing.manualAdjust = normalizeManualAdjust(incoming.manualAdjust);
         }
 
         for (const dateKey of Object.keys(incoming.scannedDaily)) {
@@ -767,6 +900,7 @@ export function clearLedgerData() {
     const store = getStore();
     store.characters = {};
     store.lastFullSyncAt = 0;
+    store.lastScanDiagnostics = null;
     saveStore();
 }
 

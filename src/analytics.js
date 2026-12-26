@@ -2,12 +2,13 @@
  * Dual-track anti-overlap merge & time/streak/session/heatmap analytics engine (Phase 2).
  */
 
-import { getStore } from './storage.js';
+import { createEmptyManualAdjust, getStore, hasManualAdjustValues } from './storage.js';
 import {
     SESSION_GAP_MS,
     dateKeyToUtcMs,
     toLocalDateKey,
     toNonNegInt,
+    toSignedInt,
     utcMsToDateKey,
 } from './utils.js';
 
@@ -78,7 +79,8 @@ export function mergeCharacterDaily(charEntry) {
 }
 
 /**
- * Compute the complete anti-overlap merged summary for a single character.
+ * Compute the complete anti-overlap merged summary for a single character,
+ * including undated scanned floors and persistent manualAdjust calibration deltas.
  * @param {object} charEntry
  */
 export function computeMergedCharacterSummary(charEntry) {
@@ -86,33 +88,57 @@ export function computeMergedCharacterSummary(charEntry) {
     const undated = charEntry?.scannedUndated || {};
     const live = charEntry?.live || {};
     const scannedSummary = charEntry?.scannedSummary || {};
+    const rawAdj = charEntry?.manualAdjust || createEmptyManualAdjust();
+    const manualAdjust = {
+        userTurns: toSignedInt(rawAdj.userTurns),
+        normal: toSignedInt(rawAdj.normal),
+        swipe: toSignedInt(rawAdj.swipe),
+        regenerate: toSignedInt(rawAdj.regenerate),
+        continue: toSignedInt(rawAdj.continue),
+        effectiveFloors: toSignedInt(rawAdj.effectiveFloors),
+        note: typeof rawAdj.note === 'string' ? rawAdj.note.trim() : '',
+    };
 
-    let userTurns = toNonNegInt(undated.userTurns);
-    let normal = toNonNegInt(undated.normal);
-    let swipe = toNonNegInt(undated.swipe);
-    let regenerate = 0;
-    let cont = 0;
+    let autoUserTurns = toNonNegInt(undated.userTurns);
+    let autoNormal = toNonNegInt(undated.normal);
+    let autoSwipe = toNonNegInt(undated.swipe);
+    let autoRegenerate = 0;
+    let autoContinue = 0;
 
     let activeDays = 0;
     for (const day of Object.values(mergedDaily)) {
-        userTurns += day.userTurns;
-        normal += day.normal;
-        swipe += day.swipe;
-        regenerate += day.regenerate;
-        cont += day.continue;
+        autoUserTurns += day.userTurns;
+        autoNormal += day.normal;
+        autoSwipe += day.swipe;
+        autoRegenerate += day.regenerate;
+        autoContinue += day.continue;
         if (day.totalTurns > 0) activeDays += 1;
     }
 
     // Reconcile against live counters so undated/legacy live counts are never lost
-    userTurns = Math.max(userTurns, toNonNegInt(live.userTurns));
-    normal = Math.max(normal, toNonNegInt(live.normal));
-    swipe = Math.max(swipe, toNonNegInt(live.swipe));
-    regenerate = Math.max(regenerate, toNonNegInt(live.regenerate));
-    cont = Math.max(cont, toNonNegInt(live.continue));
+    autoUserTurns = Math.max(autoUserTurns, toNonNegInt(live.userTurns));
+    autoNormal = Math.max(autoNormal, toNonNegInt(live.normal));
+    autoSwipe = Math.max(autoSwipe, toNonNegInt(live.swipe));
+    autoRegenerate = Math.max(autoRegenerate, toNonNegInt(live.regenerate));
+    autoContinue = Math.max(autoContinue, toNonNegInt(live.continue));
+
+    const hasScan = toNonNegInt(scannedSummary.lastScannedAt) > 0;
+    const autoEffectiveFloors = hasScan ? toNonNegInt(scannedSummary.effectiveFloors) : null;
+
+    // Apply manual calibration deltas (clamped at 0 so final values are never negative)
+    const userTurns = Math.max(0, autoUserTurns + manualAdjust.userTurns);
+    const normal = Math.max(0, autoNormal + manualAdjust.normal);
+    const swipe = Math.max(0, autoSwipe + manualAdjust.swipe);
+    const regenerate = Math.max(0, autoRegenerate + manualAdjust.regenerate);
+    const cont = Math.max(0, autoContinue + manualAdjust.continue);
+    const effectiveFloors =
+        hasScan || manualAdjust.effectiveFloors !== 0
+            ? Math.max(0, (autoEffectiveFloors ?? 0) + manualAdjust.effectiveFloors)
+            : null;
 
     const totalGenerations = normal + swipe + regenerate + cont;
     const rerollRate = normal > 0 ? (swipe + regenerate) / normal : null;
-    const hasScan = toNonNegInt(scannedSummary.lastScannedAt) > 0;
+    const hasManualAdjust = hasManualAdjustValues(manualAdjust);
 
     // Determine latest activity timestamp across live and scanned records
     let lastActiveAt = toNonNegInt(live.lastActiveAt);
@@ -138,7 +164,7 @@ export function computeMergedCharacterSummary(charEntry) {
         swipe,
         regenerate,
         continue: cont,
-        effectiveFloors: hasScan ? toNonNegInt(scannedSummary.effectiveFloors) : null,
+        effectiveFloors,
         effectiveUserFloors: hasScan ? toNonNegInt(scannedSummary.effectiveUserFloors) : null,
         effectiveAiFloors: hasScan ? toNonNegInt(scannedSummary.effectiveAiFloors) : null,
         chatCount: hasScan ? toNonNegInt(scannedSummary.chatCount) : null,
@@ -148,6 +174,16 @@ export function computeMergedCharacterSummary(charEntry) {
         rerollRate,
         activeDays,
         lastActiveAt,
+        autoStats: {
+            userTurns: autoUserTurns,
+            normal: autoNormal,
+            swipe: autoSwipe,
+            regenerate: autoRegenerate,
+            continue: autoContinue,
+            effectiveFloors: autoEffectiveFloors ?? 0,
+        },
+        manualAdjust,
+        hasManualAdjust,
     };
 }
 
