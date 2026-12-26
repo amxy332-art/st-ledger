@@ -1039,7 +1039,7 @@ test('14. Share poster themes palette completeness & dynamic computePosterLayout
     assert.ok(wrapped.every((line) => line.length > 0));
 });
 
-test('15. Editorial v0.2.4: adaptive heatmap window (12-14w vs 26w), nonlinear 24h scaling, generous margins & palettes', () => {
+test('15. Editorial v0.2.5: 20w/26w exact 638px flush heatmap, 76x76 geometric seal, tightened masthead & nonlinear 24h scaling', () => {
     const nowMs = new Date(2026, 11, 26, 14, 0, 0).getTime();
 
     // 1. Editorial palettes (no mint green) & compatibility export alias
@@ -1050,7 +1050,7 @@ test('15. Editorial v0.2.4: adaptive heatmap window (12-14w vs 26w), nonlinear 2
     assert.equal(POSTER_THEMES.slate.bg, '#131820');
     assert.equal(POSTER_THEMES.slate.accent, '#8EA7C2');
 
-    // 2. Concise history (<= 12 weeks) auto-zooms to 12-14 weeks with enlarged cells & aligned activeDays
+    // 2. Short history (<= 16 weeks) auto-selects exact 20-week flush grid: 25 + 20*24 + 19*7 === 638
     const shortStore = {
         characters: {
             'Short.png': {
@@ -1072,16 +1072,30 @@ test('15. Editorial v0.2.4: adaptive heatmap window (12-14w vs 26w), nonlinear 2
     };
     const shortPayload = buildSharePayload('Short.png', { store: shortStore, nowMs });
     assert.equal(shortPayload.charts.heatmap.isCompactWindow, true);
-    assert.ok(shortPayload.charts.heatmap.weeks >= 12 && shortPayload.charts.heatmap.weeks <= 14);
+    assert.equal(shortPayload.charts.heatmap.weeks, 20);
     assert.equal(shortPayload.charts.heatmap.windowActiveDays, shortPayload.span.activeDays);
     assert.equal(shortPayload.charts.heatmap.totalActiveDays, 3);
 
     const shortLayout = computePosterLayout(shortPayload, { hasAvatarImage: false });
-    assert.ok(shortLayout.padX >= 56, 'Editorial layout must maintain >= 56px horizontal margins');
-    assert.ok(shortLayout.heatmapSection.cellSize >= 24, 'Compact window must render enlarged cells');
+    assert.equal(shortLayout.padX, 56, 'Editorial layout must maintain 56px horizontal margins');
+    assert.equal(shortLayout.contentW, 638);
+    assert.equal(shortLayout.masthead.sealSize, 76, 'Archival geometric seal must be 76x76');
     assert.equal(shortLayout.masthead.showPortrait, false);
+    assert.equal(shortLayout.heatmapSection.cellSize, 24);
+    assert.equal(shortLayout.heatmapSection.cellGap, 7);
+    assert.equal(shortLayout.heatmapSection.weekdayW, 25);
+    assert.equal(
+        shortLayout.heatmapSection.weekdayW + 20 * shortLayout.heatmapSection.cellSize + 19 * shortLayout.heatmapSection.cellGap,
+        shortLayout.contentW,
+        '20-week heatmap must align flush to 638px content width',
+    );
 
-    // 3. Long history (> 12 weeks) keeps full 26-week panorama
+    // Tightened masthead spacing when epigraph is empty vs present
+    const quotedPayload = buildSharePayload('Short.png', { store: shortStore, nowMs, epigraph: '纸页留痕，岁月生香。' });
+    const quotedLayout = computePosterLayout(quotedPayload, { hasAvatarImage: false });
+    assert.ok(quotedLayout.metricsSection.y > shortLayout.metricsSection.y + 30);
+
+    // 3. Long history (> 16 weeks) keeps exact 26-week flush grid: 19 + 26*19 + 25*5 === 638
     const longStore = {
         characters: {
             'Long.png': {
@@ -1107,11 +1121,18 @@ test('15. Editorial v0.2.4: adaptive heatmap window (12-14w vs 26w), nonlinear 2
 
     const longLayout = computePosterLayout(longPayload, { hasAvatarImage: true });
     assert.equal(longLayout.masthead.showPortrait, true);
-    assert.ok(longLayout.heatmapSection.cellSize < shortLayout.heatmapSection.cellSize);
+    assert.equal(longLayout.heatmapSection.cellSize, 19);
+    assert.equal(longLayout.heatmapSection.cellGap, 5);
+    assert.equal(longLayout.heatmapSection.weekdayW, 19);
+    assert.equal(
+        longLayout.heatmapSection.weekdayW + 26 * longLayout.heatmapSection.cellSize + 25 * longLayout.heatmapSection.cellGap,
+        longLayout.contentW,
+        '26-week heatmap must align flush to 638px content width',
+    );
 
-    // 4. Adaptive heatmap helper handles empty columns cleanly
+    // 4. Adaptive heatmap helper handles empty columns cleanly (defaults to 20w)
     const emptyHm = selectAdaptiveHeatmapWindow({ columns: [] }, { firstDate: null, lastDate: null, spanDays: 0, activeDays: 0 }, nowMs);
-    assert.equal(emptyHm.weeks, 12);
+    assert.equal(emptyHm.weeks, 20);
     assert.equal(emptyHm.isCompactWindow, true);
 
     // 5. Nonlinear 24h scaling lifts low non-zero hours so a single huge peak never crushes them

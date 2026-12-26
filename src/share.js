@@ -1,15 +1,15 @@
 /**
- * Editorial Dossier Share Poster module for st-ledger (v0.2.4).
+ * Editorial Dossier Share Poster module for st-ledger (v0.2.5).
  * Pure browser Canvas 2D API rendering with zero external dependencies / CDNs.
  *
  * Visual Language:
  * - "Editorial Magazine / Archival Dossier" — pure paper/ink canvas with procedural paper grain,
  *   razor-thin 1px hairline rules, generous 56px margins, and zero rounded gray dashboard boxes.
- * - Typographic contrast across Serif (titles, hero numerals, epigraph, seal),
+ * - Typographic contrast across Serif (titles, hero numerals, epigraph),
  *   Monospace (catalog indices, date spans, ticks), and restrained Sans (micro labels).
- * - Adaptive heatmap window (12–14w enlarged view for concise histories; 26w for long histories).
+ * - Adaptive flush-grid heatmap (20w for <= 16w histories; 26w for longer histories; exact 638px width).
  * - Architectural stem + smooth Bezier area curve for 24h rhythm with nonlinear scaling (pow 0.58).
- * - Same-origin taint-free avatar loading with restrained Chinese serif square seal fallback.
+ * - Same-origin taint-free avatar loading with 76x76 archival geometric crosshair frame fallback.
  */
 
 import {
@@ -39,7 +39,7 @@ const MAX_BRANCH_LIST = 5;
 const MAX_BRANCH_NAME_CHARS = 32;
 
 const FONT_SERIF =
-    '"Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", Georgia, serif';
+    'Georgia, "Times New Roman", "Songti SC", "STSong", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", serif';
 const FONT_MONO =
     '"SF Mono", "JetBrains Mono", Menlo, Consolas, monospace';
 const FONT_SANS =
@@ -58,10 +58,13 @@ export const POSTER_THEMES = {
         border: 'rgba(237, 233, 225, 0.13)',
         divider: 'rgba(237, 233, 225, 0.13)',
         dividerStrong: 'rgba(237, 233, 225, 0.26)',
+        rule: 'rgba(237, 233, 225, 0.13)',
+        ruleStrong: 'rgba(237, 233, 225, 0.28)',
         frameBorder: 'rgba(237, 233, 225, 0.08)',
         textPrimary: '#EDE9E1',
         textSecondary: '#969087',
         textMuted: '#8A857D',
+        inkMuted: '#969087',
         accent: '#C4A982',
         accentSoft: 'rgba(196, 169, 130, 0.14)',
         accentStroke: 'rgba(196, 169, 130, 0.45)',
@@ -69,9 +72,10 @@ export const POSTER_THEMES = {
         barPeak: '#C4A982',
         curveFill: 'rgba(196, 169, 130, 0.11)',
         curveStroke: 'rgba(196, 169, 130, 0.38)',
-        heatmap: ['#1D1C1B', '#3E362B', '#685945', '#967F61', '#C4A982'],
+        heatmap: ['rgba(237, 233, 225, 0.03)', '#3E362B', '#685945', '#967F61', '#C4A982'],
+        heatmapEmptyBorder: 'rgba(237, 233, 225, 0.09)',
         mixColors: ['#C4A982', '#8F7A5E', '#6E6962', '#4F4C47'],
-        sealBorder: 'rgba(196, 169, 130, 0.72)',
+        sealBorder: 'rgba(196, 169, 130, 0.48)',
         sealText: '#C4A982',
         quoteBar: '#C4A982',
         grainLight: true,
@@ -86,10 +90,13 @@ export const POSTER_THEMES = {
         border: 'rgba(35, 31, 32, 0.14)',
         divider: 'rgba(35, 31, 32, 0.14)',
         dividerStrong: 'rgba(35, 31, 32, 0.28)',
+        rule: 'rgba(35, 31, 32, 0.14)',
+        ruleStrong: 'rgba(35, 31, 32, 0.28)',
         frameBorder: 'rgba(35, 31, 32, 0.09)',
         textPrimary: '#231F20',
         textSecondary: '#665A5C',
         textMuted: '#6E6163',
+        inkMuted: '#665A5C',
         accent: '#8F6A6C',
         accentSoft: 'rgba(143, 106, 108, 0.14)',
         accentStroke: 'rgba(143, 106, 108, 0.46)',
@@ -97,9 +104,10 @@ export const POSTER_THEMES = {
         barPeak: '#8F6A6C',
         curveFill: 'rgba(178, 149, 149, 0.22)',
         curveStroke: 'rgba(143, 106, 108, 0.48)',
-        heatmap: ['#DED4D4', '#CCB6B7', '#B69597', '#9F777A', '#83595D'],
+        heatmap: ['rgba(35, 31, 32, 0.032)', '#CCB6B7', '#B69597', '#9F777A', '#83595D'],
+        heatmapEmptyBorder: 'rgba(35, 31, 32, 0.10)',
         mixColors: ['#8F6A6C', '#B29595', '#8C7E80', '#B8ACAC'],
-        sealBorder: 'rgba(143, 106, 108, 0.82)',
+        sealBorder: 'rgba(143, 106, 108, 0.54)',
         sealText: '#8F6A6C',
         quoteBar: '#B29595',
         grainLight: false,
@@ -114,10 +122,13 @@ export const POSTER_THEMES = {
         border: 'rgba(226, 232, 240, 0.13)',
         divider: 'rgba(226, 232, 240, 0.13)',
         dividerStrong: 'rgba(226, 232, 240, 0.25)',
+        rule: 'rgba(226, 232, 240, 0.13)',
+        ruleStrong: 'rgba(226, 232, 240, 0.28)',
         frameBorder: 'rgba(226, 232, 240, 0.08)',
         textPrimary: '#E2E8F0',
         textSecondary: '#8B9BB0',
         textMuted: '#7C8C9E',
+        inkMuted: '#8B9BB0',
         accent: '#8EA7C2',
         accentSoft: 'rgba(142, 167, 194, 0.14)',
         accentStroke: 'rgba(142, 167, 194, 0.45)',
@@ -125,9 +136,10 @@ export const POSTER_THEMES = {
         barPeak: '#8EA7C2',
         curveFill: 'rgba(142, 167, 194, 0.11)',
         curveStroke: 'rgba(142, 167, 194, 0.40)',
-        heatmap: ['#1C232E', '#2D3C4E', '#475E77', '#69839F', '#8EA7C2'],
+        heatmap: ['rgba(226, 232, 240, 0.032)', '#2D3C4E', '#475E77', '#69839F', '#8EA7C2'],
+        heatmapEmptyBorder: 'rgba(226, 232, 240, 0.09)',
         mixColors: ['#8EA7C2', '#647C96', '#4E5D70', '#384454'],
-        sealBorder: 'rgba(142, 167, 194, 0.72)',
+        sealBorder: 'rgba(142, 167, 194, 0.48)',
         sealText: '#8EA7C2',
         quoteBar: '#8EA7C2',
         grainLight: true,
@@ -359,9 +371,9 @@ function computeDateSpan(entries) {
 }
 
 /**
- * Adaptively choose heatmap window width:
- * - If all activity is within the most recent <= 12 weeks (or empty), zoom into a rich 12–14 week grid.
- * - Otherwise preserve the full 26-week panorama.
+ * Adaptively choose heatmap window width aligned strictly to the 638px editorial grid:
+ * - If all activity is within the most recent <= 16 weeks (or empty), use a 20-week view (cell 24px, gap 7px, weekday 25px -> 638px).
+ * - Otherwise use the full 26-week panorama (cell 19px, gap 5px, weekday 19px -> 638px).
  * Also recalculates clean month labels and window active-day count aligned with masthead activeDays.
  *
  * @param {object} heatmap - 26-week heatmap matrix from computeTimeAnalytics
@@ -373,7 +385,7 @@ export function selectAdaptiveHeatmapWindow(heatmap, span, nowMs = Date.now()) {
     const totalCols = allCols.length;
     if (totalCols === 0) {
         return {
-            weeks: 12,
+            weeks: 20,
             isCompactWindow: true,
             columns: [],
             monthLabels: [],
@@ -391,7 +403,7 @@ export function selectAdaptiveHeatmapWindow(heatmap, span, nowMs = Date.now()) {
         }
     }
 
-    // Check if the character has history older than 12 weeks from now
+    // Check if the character has history older than 16 weeks (112 days) from now
     const todayUtc = dateKeyToUtcMs(toLocalDateKey(nowMs));
     const firstDateAgeDays =
         span?.firstDate ? Math.max(0, Math.round((todayUtc - dateKeyToUtcMs(span.firstDate)) / ONE_DAY_MS)) : 0;
@@ -400,10 +412,9 @@ export function selectAdaptiveHeatmapWindow(heatmap, span, nowMs = Date.now()) {
     let targetWeeks = 26;
     if (
         (span?.activeDays || 0) === 0 ||
-        (firstDateAgeDays <= 84 && activeWeeksFromEnd <= 12)
+        (firstDateAgeDays <= 112 && activeWeeksFromEnd <= 16)
     ) {
-        // Concise history: enlarge to 12–14 weeks so the heatmap feels intentional and balanced
-        targetWeeks = activeWeeksFromEnd <= 10 ? 12 : Math.min(14, activeWeeksFromEnd + 2);
+        targetWeeks = 20;
     }
 
     const displayCols = allCols.slice(-Math.min(targetWeeks, totalCols));
@@ -796,7 +807,7 @@ export function computePosterLayout(payload, measurers = {}) {
 
     const showPortrait = Boolean(payload.options?.showAvatar && measurers.hasAvatarImage);
     const portraitSize = 92;
-    const sealSize = 48;
+    const sealSize = 76;
     const rightReserve = showPortrait ? portraitSize + 24 : sealSize + 24;
     const titleMaxWidth = CONTENT_W - rightReserve;
 
@@ -813,10 +824,11 @@ export function computePosterLayout(payload, measurers = {}) {
               4,
           )
         : [];
+    const hasEpigraph = epigraphLines.length > 0;
 
     let y = 46;
 
-    // 1. Masthead (Eyebrow + double rule + Serif Title / Portrait or Seal + Span + Index Tags + Epigraph)
+    // 1. Masthead (Eyebrow + double rule + Serif Title / Portrait or Archival Seal + Span + Index Tags + Epigraph)
     const mastheadStartY = y;
     const eyebrowY = y;
     y += 28; // Eyebrow baseline + double rule spacing
@@ -833,19 +845,19 @@ export function computePosterLayout(payload, measurers = {}) {
     // Editorial index line for persona tags (slash-separated, no pill boxes)
     let tagsSection = null;
     if (payload.options?.showPersonaTags && Array.isArray(payload.personaTags) && payload.personaTags.length > 0) {
-        y += 18;
+        y += hasEpigraph ? 16 : 10;
         tagsSection = {
             y,
-            height: 22,
+            height: 20,
             tags: payload.personaTags,
         };
-        y += 22;
+        y += 20;
     }
 
     // Open-air serif epigraph quote (no background box)
     let epigraphBox = null;
-    if (epigraphLines.length > 0) {
-        y += 24;
+    if (hasEpigraph) {
+        y += 22;
         const epH = epigraphLines.length * epigraphLineHeight + 6;
         epigraphBox = {
             y,
@@ -863,6 +875,7 @@ export function computePosterLayout(payload, measurers = {}) {
         doubleRuleY: eyebrowY + 18,
         headerRowY,
         headerRowH,
+        leftBlockH,
         showPortrait,
         portraitSize,
         sealSize,
@@ -874,7 +887,7 @@ export function computePosterLayout(payload, measurers = {}) {
     };
 
     // 2. Hero Typographic Band (3-column serif big numbers + breakdown bar + 4-column highlights)
-    y += 32;
+    y += hasEpigraph ? 30 : 22;
     const heroTopY = y;
     const heroNumbersH = 104;
     const breakdownY = heroTopY + heroNumbersH + 8;
@@ -901,27 +914,24 @@ export function computePosterLayout(payload, measurers = {}) {
 
     y = heroBottomY;
 
-    // 3. Adaptive Heatmap & 4. 24-Hour Architectural Rhythm
+    // 3. Adaptive Flush-Grid Heatmap (20w: 25 + 20*24 + 19*7 = 638px; 26w: 19 + 26*19 + 25*5 = 638px)
     let heatmapSection = null;
     let hourlySection = null;
     if (payload.options?.showCharts) {
         const hmWeeks = Math.max(1, payload.charts?.heatmap?.weeks || 26);
-        const weekdayReserve = 24;
-        const availW = CONTENT_W - weekdayReserve;
-        const cellGap = hmWeeks <= 14 ? 7 : 4;
-        const maxCell = hmWeeks <= 14 ? 32 : 20;
-        const cellSize = Math.max(
-            12,
-            Math.min(maxCell, Math.floor((availW - (hmWeeks - 1) * cellGap) / hmWeeks)),
-        );
+        const isCompact = hmWeeks <= 20;
+        const weekdayW = isCompact ? 25 : 19;
+        const cellSize = isCompact ? 24 : 19;
+        const cellGap = isCompact ? 7 : 5;
         const gridH = 7 * cellSize + 6 * cellGap;
 
-        y += 34;
+        y += 32;
         const hmH = 54 + gridH + 10;
         heatmapSection = {
             y,
             height: hmH,
             weeks: hmWeeks,
+            weekdayW,
             cellSize,
             cellGap,
             gridH,
@@ -1184,34 +1194,83 @@ function drawEditorialPortrait(ctx, x, y, size, avatarImage, theme) {
 }
 
 /**
- * Draw a restrained Chinese serif square seal (48x48, thin accent frame, zero corner crosshairs).
+ * Draw an archival geometric crosshair emblem (76x76 sharp gallery frame, zero Chinese characters):
+ * 1. Crisp 1px 0-radius outer square (76x76)
+ * 2. 5px-inset 0.6px inner square (66x66)
+ * 3. Four 0.75px diagonal arms from inner corners stopping cleanly at a 10px center clearance radius
+ * 4. Central 4.5px hollow diamond (0.9px accent stroke) with a 1.2px solid accent center dot
  */
-function drawEditorialSeal(ctx, x, y, size, title, theme) {
-    ctx.strokeStyle = theme.sealBorder;
-    ctx.lineWidth = 1.25;
-    ctx.strokeRect(x + 0.5, y + 0.5, size - 1, size - 1);
+function drawEditorialSeal(ctx, x, y, size, _title, theme) {
+    const px = Math.round(x);
+    const py = Math.round(y);
+    const cx = px + size / 2;
+    const cy = py + size / 2;
 
-    ctx.strokeStyle = theme.accentSoft;
+    // 1. Outer sharp frame (1px)
+    ctx.strokeStyle = theme.ruleStrong || theme.dividerStrong;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px + 0.5, py + 0.5, size - 1, size - 1);
+
+    // 2. Inner frame inset by 5px (66x66, 0.6px)
+    const inset = 5;
+    const ix1 = px + inset + 0.5;
+    const iy1 = py + inset + 0.5;
+    const iw = size - inset * 2 - 1;
+    const ih = size - inset * 2 - 1;
+    const ix2 = ix1 + iw;
+    const iy2 = iy1 + ih;
+    ctx.strokeStyle = theme.rule || theme.divider;
+    ctx.lineWidth = 0.6;
+    ctx.strokeRect(ix1, iy1, iw, ih);
+
+    // 3. Broken diagonal cross lines (0.75px, 0.45 opacity, 10px center clearance radius)
+    const clearOffset = 10 / Math.SQRT2;
+    ctx.save();
+    ctx.strokeStyle = theme.inkMuted || theme.textSecondary;
+    ctx.globalAlpha = 0.45;
     ctx.lineWidth = 0.75;
-    ctx.strokeRect(x + 4.5, y + 4.5, size - 9, size - 9);
+    ctx.beginPath();
+    // Top-left arm
+    ctx.moveTo(ix1, iy1);
+    ctx.lineTo(cx - clearOffset, cy - clearOffset);
+    // Top-right arm
+    ctx.moveTo(ix2, iy1);
+    ctx.lineTo(cx + clearOffset, cy - clearOffset);
+    // Bottom-left arm
+    ctx.moveTo(ix1, iy2);
+    ctx.lineTo(cx - clearOffset, cy + clearOffset);
+    // Bottom-right arm
+    ctx.moveTo(ix2, iy2);
+    ctx.lineTo(cx + clearOffset, cy + clearOffset);
+    ctx.stroke();
+    ctx.restore();
 
-    const firstChar = Array.from(String(title || '档').trim())[0] || '档';
-    ctx.fillStyle = theme.sealText;
-    ctx.font = `600 24px ${FONT_SERIF}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(firstChar.toUpperCase(), x + size / 2, y + size / 2 + 1);
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
+    // 4. Center hollow micro-diamond (radius 4.5px, 0.9px accent) + 1.2px solid dot
+    const r = 4.5;
+    ctx.strokeStyle = theme.accent;
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r);
+    ctx.lineTo(cx + r, cy);
+    ctx.lineTo(cx, cy + r);
+    ctx.lineTo(cx - r, cy);
+    ctx.closePath();
+    ctx.stroke();
+
+    ctx.fillStyle = theme.accent;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 1.2, 0, Math.PI * 2);
+    ctx.fill();
 }
 
 /**
- * Draw the borderless editorial adaptive heatmap section.
+ * Draw the borderless editorial adaptive heatmap section strictly flush to 638px (PAD_X..750-PAD_X).
  */
 function drawEditorialHeatmap(ctx, section, heatmap, theme) {
     const x = PAD_X;
     const y = section.y;
     const w = CONTENT_W;
+    const mutedInk = theme.inkMuted || theme.textSecondary;
 
     // Top section rule
     drawHairlineH(ctx, x, x + w, y, theme.divider, 1);
@@ -1220,49 +1279,57 @@ function drawEditorialHeatmap(ctx, section, heatmap, theme) {
     const titleY = y + 24;
     ctx.fillStyle = theme.textPrimary;
     ctx.font = `500 13px ${FONT_SANS}`;
-    ctx.fillText(`活跃热力图`, x, titleY);
+    ctx.fillText('活跃热力图', x, titleY);
 
     const windowSummary =
         heatmap.totalActiveDays > heatmap.windowActiveDays
             ? `近 ${heatmap.weeks} 周 · 窗口内活跃 ${formatNumber(heatmap.windowActiveDays)} 天 / 累计 ${formatNumber(heatmap.totalActiveDays)} 天`
             : `近 ${heatmap.weeks} 周 · 活跃 ${formatNumber(heatmap.windowActiveDays)} 天`;
-    ctx.fillStyle = theme.textSecondary;
+    ctx.fillStyle = mutedInk;
     ctx.font = `400 11px ${FONT_MONO}`;
     ctx.fillText(windowSummary, x + 78, titleY);
 
-    // High-contrast top-right legend (uses theme.textSecondary, >= 4.5:1)
+    // High-contrast top-right legend (explicitly re-applying mutedInk for both '多' and '少')
     const legendCell = 10;
     const legendGap = 3;
     const legendRight = x + w;
     ctx.font = `400 11px ${FONT_SANS}`;
-    ctx.fillStyle = theme.textSecondary;
     ctx.textAlign = 'right';
+    ctx.fillStyle = mutedInk;
     ctx.fillText('多', legendRight, titleY);
+
     let lx = legendRight - 18 - legendCell;
     for (let lvl = 4; lvl >= 0; lvl--) {
         fillRoundRect(ctx, lx, titleY - 9, legendCell, legendCell, 2, theme.heatmap[lvl]);
+        if (lvl === 0 && theme.heatmapEmptyBorder) {
+            traceRoundRect(ctx, lx + 0.25, titleY - 8.75, legendCell - 0.5, legendCell - 0.5, 2);
+            ctx.strokeStyle = theme.heatmapEmptyBorder;
+            ctx.lineWidth = 0.5;
+            ctx.stroke();
+        }
         lx -= legendCell + legendGap;
     }
+
+    // Explicitly restore inkMuted before drawing '少' (fixes invisible '少' bug)
+    ctx.fillStyle = mutedInk;
     ctx.fillText('少', lx + legendCell - 3, titleY);
     ctx.textAlign = 'left';
 
-    // Grid geometry
+    // Exact flush-grid geometry: weekdayW + weeks*cellSize + (weeks-1)*cellGap === 638px
     const cols = Array.isArray(heatmap.columns) ? heatmap.columns : [];
     const cellSize = section.cellSize;
     const cellGap = section.cellGap;
-    const weekCount = Math.max(1, cols.length);
-    const gridW = weekCount * cellSize + (weekCount - 1) * cellGap;
-    const weekdayW = 22;
-    const gridStartX = x + weekdayW + Math.max(0, Math.floor((w - weekdayW - gridW) / 2));
+    const weekdayW = section.weekdayW || (cols.length <= 20 ? 25 : 19);
+    const gridStartX = x + weekdayW;
     const monthY = y + 48;
     const gridStartY = y + 58;
 
-    // Month labels with clean spacing
+    // Month labels aligned directly above column starts
     const monthByWeek = new Map();
     for (const m of heatmap.monthLabels || []) {
         monthByWeek.set(m.weekIndex, m.label);
     }
-    ctx.fillStyle = theme.textSecondary;
+    ctx.fillStyle = mutedInk;
     ctx.font = `400 10.5px ${FONT_MONO}`;
     let lastLabelRight = -1;
     for (let wIdx = 0; wIdx < cols.length; wIdx++) {
@@ -1275,20 +1342,19 @@ function drawEditorialHeatmap(ctx, section, heatmap, theme) {
         }
     }
 
-    // Weekday ticks
+    // Weekday ticks flush with left 56px margin
     const weekdayLabels = { 1: '一', 3: '三', 5: '五' };
-    ctx.fillStyle = theme.textSecondary;
+    ctx.fillStyle = mutedInk;
     ctx.font = `400 10px ${FONT_SANS}`;
-    ctx.textAlign = 'right';
+    ctx.textAlign = 'left';
     for (const [rowIdxStr, txt] of Object.entries(weekdayLabels)) {
         const rowIdx = Number(rowIdxStr);
-        const cy = gridStartY + rowIdx * (cellSize + cellGap) + cellSize * 0.7;
-        ctx.fillText(txt, gridStartX - 8, cy);
+        const cy = gridStartY + rowIdx * (cellSize + cellGap) + cellSize * 0.72;
+        ctx.fillText(txt, x, cy);
     }
-    ctx.textAlign = 'left';
 
-    // Crisp editorial square cells (subtle 2px radius)
-    const cellRadius = cellSize >= 22 ? 3 : 2;
+    // Swiss-grid cells: whisper-thin 0.5px framed empty cells + rich filled levels 1..4
+    const cellRadius = 2;
     for (let wIdx = 0; wIdx < cols.length; wIdx++) {
         const col = cols[wIdx];
         const cx = gridStartX + wIdx * (cellSize + cellGap);
@@ -1296,8 +1362,14 @@ function drawEditorialHeatmap(ctx, section, heatmap, theme) {
             const cell = col[dIdx];
             if (cell.isFuture) continue;
             const cy = gridStartY + dIdx * (cellSize + cellGap);
-            const color = theme.heatmap[Math.min(4, Math.max(0, cell.level || 0))];
-            fillRoundRect(ctx, cx, cy, cellSize, cellSize, cellRadius, color);
+            const lvl = Math.min(4, Math.max(0, cell.level || 0));
+            fillRoundRect(ctx, cx, cy, cellSize, cellSize, cellRadius, theme.heatmap[lvl]);
+            if (lvl === 0 && theme.heatmapEmptyBorder) {
+                traceRoundRect(ctx, cx + 0.25, cy + 0.25, cellSize - 0.5, cellSize - 0.5, cellRadius);
+                ctx.strokeStyle = theme.heatmapEmptyBorder;
+                ctx.lineWidth = 0.5;
+                ctx.stroke();
+            }
         }
     }
 }
@@ -1455,7 +1527,8 @@ function drawEditorialHourly(ctx, section, hourly, theme) {
 }
 
 /**
- * Draw the borderless 4-column Worldline Brief section with optional indexed branch list.
+ * Draw the borderless 3-column Worldline Brief section (mirroring the 3-column hero metrics grid)
+ * with optional indexed branch list.
  */
 function drawEditorialBranches(ctx, section, branchInfo, theme) {
     const x = PAD_X;
@@ -1469,7 +1542,7 @@ function drawEditorialBranches(ctx, section, branchInfo, theme) {
     ctx.font = `500 13px ${FONT_SANS}`;
     ctx.fillText('世界线简报', x, titleY);
 
-    ctx.fillStyle = theme.textSecondary;
+    ctx.fillStyle = theme.inkMuted || theme.textSecondary;
     ctx.font = `400 11px ${FONT_MONO}`;
     ctx.textAlign = 'right';
     ctx.fillText(
@@ -1481,7 +1554,6 @@ function drawEditorialBranches(ctx, section, branchInfo, theme) {
 
     const cols = [
         { label: '世界线文件', value: formatNumber(branchInfo.chatCount) },
-        { label: '去重有效楼层', value: formatNumber(branchInfo.effectiveFloors) },
         { label: '分叉节点', value: formatNumber(branchInfo.branchPoints) },
         { label: '重叠节省', value: formatNumber(branchInfo.savedFloors) },
     ];
@@ -1493,8 +1565,8 @@ function drawEditorialBranches(ctx, section, branchInfo, theme) {
         if (idx > 0) {
             drawHairlineV(ctx, cx, rowY + 2, rowY + 42, theme.divider, 1);
         }
-        const padLeft = idx === 0 ? 0 : 16;
-        ctx.fillStyle = theme.textSecondary;
+        const padLeft = idx === 0 ? 0 : 20;
+        ctx.fillStyle = theme.inkMuted || theme.textSecondary;
         ctx.font = `400 11.5px ${FONT_SANS}`;
         ctx.fillText(col.label, cx + padLeft, rowY + 13);
 
@@ -1607,12 +1679,12 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
     // Top double hairline rule
     drawDoubleRule(ctx, PAD_X, POSTER_WIDTH - PAD_X, mh.doubleRuleY, theme.dividerStrong, theme.divider, false);
 
-    // Right side: Portrait (when enabled & loaded) OR restrained Chinese serif square seal (no scanner brackets!)
+    // Right side: Portrait (when enabled & loaded) OR 76x76 archival geometric crosshair emblem
     if (hasAvatarImage) {
         drawEditorialPortrait(
             ctx,
             POSTER_WIDTH - PAD_X - mh.portraitSize,
-            mh.headerRowY + 4,
+            mh.headerRowY + Math.max(2, Math.round((mh.headerRowH - mh.portraitSize) / 2)),
             mh.portraitSize,
             avatarImage,
             theme,
@@ -1621,7 +1693,7 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
         drawEditorialSeal(
             ctx,
             POSTER_WIDTH - PAD_X - mh.sealSize,
-            mh.headerRowY + 6,
+            mh.headerRowY + Math.max(2, Math.round((mh.headerRowH - mh.sealSize) / 2)),
             mh.sealSize,
             payload.title,
             theme,
@@ -1656,7 +1728,7 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
         const indexLine = layout.tagsSection.tags.join('   /   ');
         ctx.fillStyle = theme.textSecondary;
         ctx.font = `400 12.5px ${FONT_SANS}`;
-        ctx.fillText(indexLine, PAD_X, layout.tagsSection.y + 15);
+        ctx.fillText(indexLine, PAD_X, layout.tagsSection.y + 14);
     }
 
     // Open-air Serif Epigraph Quote (zero gray card background!)
@@ -1767,7 +1839,7 @@ export function renderPosterToCanvas(payload, themeId = 'obsidian', avatarImage 
         ctx.fillText(item.label, cx + padLeft, hs.y + 20);
 
         ctx.fillStyle = theme.textPrimary;
-        ctx.font = `600 17px ${FONT_SERIF}`;
+        ctx.font = `700 17px ${FONT_SERIF}`;
         ctx.fillText(truncateText(item.value, 14), cx + padLeft, hs.y + 44);
 
         ctx.fillStyle = theme.textMuted;
