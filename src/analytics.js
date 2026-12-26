@@ -52,16 +52,42 @@ export function mergeCharacterDaily(charEntry) {
         const cont = toNonNegInt(l.continue);
 
         const hours = {};
+        const aiHours = {};
+        const userHours = {};
         const lHours = l.hours || {};
         const sHours = s.hours || {};
+        const lAiHours = l.aiHours || {};
+        const sAiHours = s.aiHours || {};
+        const lUserHours = l.userHours || {};
+        const sUserHours = s.userHours || {};
+
+        const aiGenerations = normal + swipe + regenerate + cont;
+        const totalTurns = userTurns + aiGenerations;
+        const hasSplitHours =
+            Object.keys(lAiHours).length > 0 ||
+            Object.keys(sAiHours).length > 0 ||
+            Object.keys(lUserHours).length > 0 ||
+            Object.keys(sUserHours).length > 0;
+
         for (let h = 0; h < 24; h++) {
             const key = String(h);
             const val = Math.max(toNonNegInt(lHours[key]), toNonNegInt(sHours[key]));
             if (val > 0) hours[key] = val;
-        }
 
-        const aiGenerations = normal + swipe + regenerate + cont;
-        const totalTurns = userTurns + aiGenerations;
+            if (hasSplitHours) {
+                const aiVal = Math.max(toNonNegInt(lAiHours[key]), toNonNegInt(sAiHours[key]));
+                const userVal = Math.max(toNonNegInt(lUserHours[key]), toNonNegInt(sUserHours[key]));
+                if (aiVal > 0) aiHours[key] = aiVal;
+                if (userVal > 0) userHours[key] = userVal;
+            } else if (val > 0) {
+                // Backward-compatible estimation for legacy buckets without aiHours/userHours
+                const aiRatio = totalTurns > 0 ? aiGenerations / totalTurns : 0;
+                const estAi = Math.round(val * aiRatio);
+                const estUser = Math.max(0, val - estAi);
+                if (estAi > 0) aiHours[key] = estAi;
+                if (estUser > 0) userHours[key] = estUser;
+            }
+        }
 
         merged[dateKey] = {
             userTurns,
@@ -72,6 +98,8 @@ export function mergeCharacterDaily(charEntry) {
             aiGenerations,
             totalTurns,
             hours,
+            aiHours,
+            userHours,
         };
     }
 
@@ -277,17 +305,26 @@ export function mergeSessionIntervals(rawIntervals) {
         let start = 0;
         let end = 0;
         let turns = 0;
+        let aiTurns = 0;
         if (Array.isArray(item) && item.length >= 3) {
             start = toNonNegInt(item[0]);
             end = Math.max(start, toNonNegInt(item[1]));
             turns = Math.max(1, toNonNegInt(item[2]));
+            aiTurns =
+                item.length >= 4 && item[3] !== undefined && item[3] !== null
+                    ? Math.min(turns, toNonNegInt(item[3]))
+                    : Math.ceil(turns / 2);
         } else if (item && typeof item === 'object') {
             start = toNonNegInt(item.start);
             end = Math.max(start, toNonNegInt(item.end));
             turns = Math.max(1, toNonNegInt(item.turns));
+            aiTurns =
+                item.aiTurns !== undefined && item.aiTurns !== null
+                    ? Math.min(turns, toNonNegInt(item.aiTurns))
+                    : Math.ceil(turns / 2);
         }
         if (start > 0) {
-            normalized.push({ start, end, turns });
+            normalized.push({ start, end, turns, aiTurns });
         }
     }
 
@@ -300,23 +337,25 @@ export function mergeSessionIntervals(rawIntervals) {
         const cur = merged[merged.length - 1];
 
         if (next.start <= cur.end) {
-            // Overlapping intervals: anti-overlap merge
             if (next.end <= cur.end) {
-                // Fully contained
                 cur.turns = Math.max(cur.turns, next.turns);
+                cur.aiTurns = Math.max(cur.aiTurns, next.aiTurns);
             } else {
-                // Partial overlap: add only proportional non-overlapping tail turns
                 const nextDuration = Math.max(1, next.end - next.start);
                 const nonOverlapDuration = next.end - cur.end;
                 const tailRatio = Math.min(1, Math.max(0, nonOverlapDuration / nextDuration));
-                const estimated = Math.round(cur.turns + next.turns * tailRatio);
-                cur.turns = Math.max(cur.turns, next.turns, estimated);
+                cur.turns = Math.max(cur.turns, next.turns, Math.round(cur.turns + next.turns * tailRatio));
+                cur.aiTurns = Math.max(
+                    cur.aiTurns,
+                    next.aiTurns,
+                    Math.round(cur.aiTurns + next.aiTurns * tailRatio),
+                );
                 cur.end = next.end;
             }
         } else if (next.start - cur.end <= SESSION_GAP_MS) {
-            // Disjoint but within 30-minute continuous session threshold
             cur.end = next.end;
             cur.turns += next.turns;
+            cur.aiTurns += next.aiTurns;
         } else {
             merged.push({ ...next });
         }
@@ -327,6 +366,7 @@ export function mergeSessionIntervals(rawIntervals) {
         end: s.end,
         durationMs: Math.max(0, s.end - s.start),
         turns: s.turns,
+        aiTurns: Math.min(s.turns, s.aiTurns),
         dateKey: toLocalDateKey(s.start),
     }));
 }
@@ -375,7 +415,6 @@ export function computeStreaks(activeDateKeys, nowMs = Date.now()) {
         longest = { days: runDays, startDate: runStart, endDate: lastDate };
     }
 
-    // Current streak is valid if the most recent active day is today or yesterday
     const todayKey = toLocalDateKey(nowMs);
     const todayUtc = dateKeyToUtcMs(todayKey);
     const yesterdayKey = utcMsToDateKey(todayUtc - ONE_DAY_MS);
@@ -394,7 +433,8 @@ export function computeStreaks(activeDateKeys, nowMs = Date.now()) {
 
 /**
  * Build a GitHub-style week-aligned heatmap matrix (26 or 52 weeks) with 5 intensity levels (0..4).
- * @param {Record<string, { totalTurns: number, userTurns: number, aiGenerations: number }>} dailyMap
+ * Graded strictly by AI real generation turns; carries userTurns & totalInteractions for tooltips.
+ * @param {Record<string, { totalTurns?: number, userTurns?: number, aiGenerations?: number }>} dailyMap
  * @param {number} [weeks=26]
  * @param {number} [nowMs=Date.now()]
  */
@@ -404,7 +444,6 @@ export function buildHeatmapMatrix(dailyMap, weeks = 26, nowMs = Date.now()) {
     const todayUtc = dateKeyToUtcMs(todayKey);
     const todayDow = new Date(todayUtc).getUTCDay(); // 0=Sun..6=Sat
 
-    // Start on Sunday of (weekCount - 1) weeks before the current week's Sunday
     const currentWeekSundayUtc = todayUtc - todayDow * ONE_DAY_MS;
     const startUtc = currentWeekSundayUtc - (weekCount - 1) * 7 * ONE_DAY_MS;
 
@@ -418,23 +457,25 @@ export function buildHeatmapMatrix(dailyMap, weeks = 26, nowMs = Date.now()) {
             const dateKey = utcMsToDateKey(cellUtc);
             const isFuture = cellUtc > todayUtc;
             const info = !isFuture && dailyMap[dateKey] ? dailyMap[dateKey] : null;
-            const count = info ? info.totalTurns : 0;
-            if (!isFuture && count > 0) {
-                nonZeroCounts.push(count);
+            const aiGenerations = info ? toNonNegInt(info.aiGenerations) : 0;
+            const userTurns = info ? toNonNegInt(info.userTurns) : 0;
+            const totalInteractions = userTurns + aiGenerations;
+            if (!isFuture && aiGenerations > 0) {
+                nonZeroCounts.push(aiGenerations);
             }
             col.push({
                 dateKey,
                 isFuture,
-                count,
-                userTurns: info ? info.userTurns : 0,
-                aiGenerations: info ? info.aiGenerations : 0,
+                count: aiGenerations,
+                userTurns,
+                aiGenerations,
+                totalInteractions,
                 level: 0,
             });
         }
         rawCells.push(col);
     }
 
-    // Dynamic 4-tier thresholds for non-zero counts (level 1..4)
     let q1 = 1;
     let q2 = 2;
     let q3 = 3;
@@ -461,7 +502,6 @@ export function buildHeatmapMatrix(dailyMap, weeks = 26, nowMs = Date.now()) {
         }
     }
 
-    // Month labels per week column
     const monthLabels = [];
     let lastMonth = -1;
     for (let w = 0; w < weekCount; w++) {
@@ -482,24 +522,33 @@ export function buildHeatmapMatrix(dailyMap, weeks = 26, nowMs = Date.now()) {
 }
 
 /**
- * Build 24-hour (00:00 - 23:00) activity distribution dataset.
- * @param {number[]} hourlyTotals - length 24 array
+ * Build 24-hour (00:00 - 23:00) activity distribution dataset graded strictly by AI generation turns.
+ * Accepts either length-24 AI counts array OR { aiTotals, userTotals }.
+ * @param {number[] | { aiTotals: number[], userTotals?: number[] }} hourlyInput
  */
-export function buildHourlyDistribution(hourlyTotals) {
-    const counts = Array.from({ length: 24 }, (_, h) => toNonNegInt(hourlyTotals?.[h]));
-    const sum = counts.reduce((acc, v) => acc + v, 0);
-    const maxCount = Math.max(0, ...counts);
+export function buildHourlyDistribution(hourlyInput) {
+    const rawAi = Array.isArray(hourlyInput) ? hourlyInput : hourlyInput?.aiTotals || [];
+    const rawUser = Array.isArray(hourlyInput) ? [] : hourlyInput?.userTotals || [];
 
-    const buckets = counts.map((count, hour) => {
+    const aiCounts = Array.from({ length: 24 }, (_, h) => toNonNegInt(rawAi[h]));
+    const userCounts = Array.from({ length: 24 }, (_, h) => toNonNegInt(rawUser[h]));
+    const sum = aiCounts.reduce((acc, v) => acc + v, 0);
+    const maxCount = Math.max(0, ...aiCounts);
+
+    const buckets = aiCounts.map((aiCount, hour) => {
+        const userCount = userCounts[hour];
         const shortLabel = String(hour).padStart(2, '0');
         return {
             hour,
             shortLabel,
             label: `${shortLabel}:00`,
-            count,
-            pct: sum > 0 ? (count / sum) * 100 : 0,
-            heightPct: maxCount > 0 ? (count / maxCount) * 100 : 0,
-            isPeak: maxCount > 0 && count === maxCount,
+            count: aiCount,
+            aiCount,
+            userCount,
+            totalCount: aiCount + userCount,
+            pct: sum > 0 ? (aiCount / sum) * 100 : 0,
+            heightPct: maxCount > 0 ? (aiCount / maxCount) * 100 : 0,
+            isPeak: maxCount > 0 && aiCount === maxCount,
         };
     });
 
@@ -515,6 +564,7 @@ export function buildHourlyDistribution(hourlyTotals) {
 
 /**
  * Compute full Time & Records analytics for all characters or a single character.
+ * Unified turns metric: all "轮" primary values strictly reflect AI real generations.
  * @param {string} [avatarFilter='all']
  * @param {{ weeks?: number, nowMs?: number, store?: object }} [options]
  */
@@ -531,7 +581,8 @@ export function computeTimeAnalytics(avatarFilter = 'all', options = {}) {
             : Object.values(store.characters || {});
 
     const combinedDaily = {};
-    const hourlyTotals = new Array(24).fill(0);
+    const hourlyAiTotals = new Array(24).fill(0);
+    const hourlyUserTotals = new Array(24).fill(0);
     const allRawSessions = [];
 
     for (const entry of entries) {
@@ -557,10 +608,16 @@ export function computeTimeAnalytics(avatarFilter = 'all', options = {}) {
             target.aiGenerations += day.aiGenerations;
             target.totalTurns += day.totalTurns;
 
-            for (const [hKey, hCount] of Object.entries(day.hours)) {
+            for (const [hKey, hCount] of Object.entries(day.aiHours || {})) {
                 const h = Number(hKey);
                 if (h >= 0 && h < 24) {
-                    hourlyTotals[h] += hCount;
+                    hourlyAiTotals[h] += hCount;
+                }
+            }
+            for (const [hKey, hCount] of Object.entries(day.userHours || {})) {
+                const h = Number(hKey);
+                if (h >= 0 && h < 24) {
+                    hourlyUserTotals[h] += hCount;
                 }
             }
         }
@@ -573,18 +630,30 @@ export function computeTimeAnalytics(avatarFilter = 'all', options = {}) {
         }
     }
 
-    // Peak day
+    // Peak day ranked strictly by AI real generation turns
     let peakDay = null;
     const activeDateKeys = [];
     for (const [dateKey, day] of Object.entries(combinedDaily)) {
         if (day.totalTurns <= 0) continue;
         activeDateKeys.push(dateKey);
-        if (!peakDay || day.totalTurns > peakDay.totalTurns || (day.totalTurns === peakDay.totalTurns && dateKey > peakDay.dateKey)) {
+        if (day.aiGenerations <= 0) continue;
+
+        const isBetter =
+            !peakDay ||
+            day.aiGenerations > peakDay.aiGenerations ||
+            (day.aiGenerations === peakDay.aiGenerations && day.totalTurns > peakDay.totalInteractions) ||
+            (day.aiGenerations === peakDay.aiGenerations &&
+                day.totalTurns === peakDay.totalInteractions &&
+                dateKey > peakDay.dateKey);
+
+        if (isBetter) {
             peakDay = {
                 dateKey,
-                totalTurns: day.totalTurns,
-                userTurns: day.userTurns,
                 aiGenerations: day.aiGenerations,
+                userTurns: day.userTurns,
+                totalInteractions: day.totalTurns,
+                // Alias strictly aligned to AI real generation turns
+                totalTurns: day.aiGenerations,
             };
         }
     }
@@ -598,21 +667,24 @@ export function computeTimeAnalytics(avatarFilter = 'all', options = {}) {
         if (
             !longestDurationSession ||
             s.durationMs > longestDurationSession.durationMs ||
-            (s.durationMs === longestDurationSession.durationMs && s.turns > longestDurationSession.turns)
+            (s.durationMs === longestDurationSession.durationMs && s.aiTurns > longestDurationSession.aiTurns)
         ) {
             longestDurationSession = s;
         }
         if (
             !maxTurnsSession ||
-            s.turns > maxTurnsSession.turns ||
-            (s.turns === maxTurnsSession.turns && s.durationMs > maxTurnsSession.durationMs)
+            s.aiTurns > maxTurnsSession.aiTurns ||
+            (s.aiTurns === maxTurnsSession.aiTurns && s.durationMs > maxTurnsSession.durationMs)
         ) {
             maxTurnsSession = s;
         }
     }
 
     const heatmap = buildHeatmapMatrix(combinedDaily, weeks, nowMs);
-    const hourly = buildHourlyDistribution(hourlyTotals);
+    const hourly = buildHourlyDistribution({
+        aiTotals: hourlyAiTotals,
+        userTotals: hourlyUserTotals,
+    });
 
     return {
         avatarFilter,

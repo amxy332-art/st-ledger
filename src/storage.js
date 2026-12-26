@@ -32,6 +32,7 @@ let fallbackStore = null;
 export function createDefaultSettings() {
     return {
         autoScanOnStartup: true,
+        includeHiddenMessages: true,
     };
 }
 
@@ -65,6 +66,7 @@ export function createEmptyScannedSummary() {
         branchCount: 0,
         lastScannedAt: 0,
         scanAlgoVersion: 0,
+        includeHiddenMessages: true,
     };
 }
 
@@ -142,6 +144,8 @@ export function createDailyBucket() {
         userTurns: 0,
         scannedTurns: 0,
         hours: {},
+        aiHours: {},
+        userHours: {},
     };
 }
 
@@ -164,7 +168,7 @@ function normalizeHoursMap(rawHours) {
 }
 
 /**
- * Normalize session entries. Supports both [start, end, turns] tuples and { start, end, turns } objects.
+ * Normalize session entries. Supports [start, end, turns, aiTurns?] tuples and { start, end, turns, aiTurns? } objects.
  * Returns normalized tuples for live sessions, or objects for scannedSessions.
  * @param {any[]} rawSessions
  * @param {'tuple'|'object'} format
@@ -176,25 +180,36 @@ function normalizeSessions(rawSessions, format = 'tuple') {
         let startMs = 0;
         let endMs = 0;
         let turns = 0;
+        let aiTurns = null;
         if (Array.isArray(item) && item.length >= 3) {
             startMs = toNonNegInt(item[0]);
             endMs = Math.max(startMs, toNonNegInt(item[1]));
             turns = Math.max(1, toNonNegInt(item[2]));
+            if (item.length >= 4 && item[3] !== undefined && item[3] !== null) {
+                aiTurns = Math.min(turns, toNonNegInt(item[3]));
+            }
         } else if (item && typeof item === 'object') {
             startMs = toNonNegInt(item.start);
             endMs = Math.max(startMs, toNonNegInt(item.end));
             turns = Math.max(1, toNonNegInt(item.turns));
+            if (item.aiTurns !== undefined && item.aiTurns !== null) {
+                aiTurns = Math.min(turns, toNonNegInt(item.aiTurns));
+            }
         }
         if (startMs > 0) {
-            valid.push([startMs, endMs, turns]);
+            valid.push([startMs, endMs, turns, aiTurns]);
         }
     }
     valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const sliced = valid.slice(-MAX_STORED_SESSIONS_PER_CHAR);
     if (format === 'object') {
-        return sliced.map(([start, end, turns]) => ({ start, end, turns }));
+        return sliced.map(([start, end, turns, aiTurns]) =>
+            aiTurns !== null ? { start, end, turns, aiTurns } : { start, end, turns },
+        );
     }
-    return sliced;
+    return sliced.map(([start, end, turns, aiTurns]) =>
+        aiTurns !== null ? [start, end, turns, aiTurns] : [start, end, turns],
+    );
 }
 
 /**
@@ -238,6 +253,10 @@ function normalizeStore(raw) {
             typeof rawSettings.autoScanOnStartup === 'boolean'
                 ? rawSettings.autoScanOnStartup
                 : defaults.autoScanOnStartup,
+        includeHiddenMessages:
+            typeof rawSettings.includeHiddenMessages === 'boolean'
+                ? rawSettings.includeHiddenMessages
+                : defaults.includeHiddenMessages,
     };
 
     if (store.lastScanDiagnostics && typeof store.lastScanDiagnostics === 'object') {
@@ -251,6 +270,18 @@ function normalizeStore(raw) {
                       avatar: String(f?.avatar || ''),
                       charName: String(f?.charName || ''),
                       fileName: String(f?.fileName || ''),
+                      error: String(f?.error || ''),
+                  }))
+                : [],
+            fileDetails: Array.isArray(d.fileDetails)
+                ? d.fileDetails.slice(0, 200).map((f) => ({
+                      avatar: String(f?.avatar || ''),
+                      charName: String(f?.charName || ''),
+                      fileName: String(f?.fileName || ''),
+                      rawCount: toNonNegInt(f?.rawCount),
+                      hiddenCount: toNonNegInt(f?.hiddenCount),
+                      effectiveCount: toNonNegInt(f?.effectiveCount),
+                      status: f?.status === 'error' ? 'error' : 'ok',
                       error: String(f?.error || ''),
                   }))
                 : [],
@@ -342,6 +373,8 @@ function normalizeCharacterEntry(avatar, entry) {
                 userTurns: toNonNegInt(bucket.userTurns),
                 scannedTurns: toNonNegInt(bucket.scannedTurns),
                 hours: normalizeHoursMap(bucket.hours),
+                aiHours: normalizeHoursMap(bucket.aiHours),
+                userHours: normalizeHoursMap(bucket.userHours),
             };
         }
     }
@@ -368,6 +401,10 @@ function normalizeCharacterEntry(avatar, entry) {
         branchCount: toNonNegInt(rawSummary.branchCount),
         lastScannedAt: toNonNegInt(rawSummary.lastScannedAt),
         scanAlgoVersion: toNonNegInt(rawSummary.scanAlgoVersion),
+        includeHiddenMessages:
+            typeof rawSummary.includeHiddenMessages === 'boolean'
+                ? rawSummary.includeHiddenMessages
+                : true,
     };
 
     // 5. Phase 2 scannedDaily
@@ -381,6 +418,8 @@ function normalizeCharacterEntry(avatar, entry) {
                 normal: toNonNegInt(bucket.normal),
                 swipe: toNonNegInt(bucket.swipe),
                 hours: normalizeHoursMap(bucket.hours),
+                aiHours: normalizeHoursMap(bucket.aiHours),
+                userHours: normalizeHoursMap(bucket.userHours),
             };
         }
     }
@@ -463,6 +502,9 @@ export function updateSettings(partial) {
     if (typeof partial?.autoScanOnStartup === 'boolean') {
         store.settings.autoScanOnStartup = partial.autoScanOnStartup;
     }
+    if (typeof partial?.includeHiddenMessages === 'boolean') {
+        store.settings.includeHiddenMessages = partial.includeHiddenMessages;
+    }
     saveStore();
     return store.settings;
 }
@@ -526,16 +568,21 @@ export function ensureCharacter(avatar, name) {
 function ensureDailyBucket(charEntry, dateKey) {
     if (!charEntry.daily[dateKey]) {
         charEntry.daily[dateKey] = createDailyBucket();
+    } else {
+        if (!charEntry.daily[dateKey].aiHours) charEntry.daily[dateKey].aiHours = {};
+        if (!charEntry.daily[dateKey].userHours) charEntry.daily[dateKey].userHours = {};
     }
     return charEntry.daily[dateKey];
 }
 
 /**
  * Incrementally update the character's continuous live session list (<= 30 min gap).
+ * Tuple format: [startMs, endMs, totalInteractions, aiTurns]
  * @param {object} charEntry
  * @param {number} ts
+ * @param {boolean} isAi
  */
-function touchSession(charEntry, ts) {
+function touchSession(charEntry, ts, isAi) {
     if (!Number.isFinite(ts) || ts <= 0) return;
     const sessions = charEntry.sessions;
     const last = sessions.length > 0 ? sessions[sessions.length - 1] : null;
@@ -543,8 +590,13 @@ function touchSession(charEntry, ts) {
     if (last && ts >= last[0] && ts - last[1] <= SESSION_GAP_MS) {
         last[1] = Math.max(last[1], ts);
         last[2] += 1;
+        if (last.length < 4) {
+            last[3] = isAi ? 1 : 0;
+        } else if (isAi) {
+            last[3] += 1;
+        }
     } else if (!last || ts > last[1]) {
-        sessions.push([ts, ts, 1]);
+        sessions.push([ts, ts, 1, isAi ? 1 : 0]);
         if (sessions.length > MAX_STORED_SESSIONS_PER_CHAR) {
             sessions.splice(0, sessions.length - MAX_STORED_SESSIONS_PER_CHAR);
         }
@@ -570,8 +622,9 @@ export function recordGeneration(avatar, name, kind, ts = Date.now()) {
     const bucket = ensureDailyBucket(charEntry, dateKey);
     bucket[kind] += 1;
     bucket.hours[hourKey] = (bucket.hours[hourKey] || 0) + 1;
+    bucket.aiHours[hourKey] = (bucket.aiHours[hourKey] || 0) + 1;
 
-    touchSession(charEntry, ts);
+    touchSession(charEntry, ts, true);
     saveStore();
 }
 
@@ -593,8 +646,9 @@ export function recordUserMessage(avatar, name, ts = Date.now()) {
     const bucket = ensureDailyBucket(charEntry, dateKey);
     bucket.userTurns += 1;
     bucket.hours[hourKey] = (bucket.hours[hourKey] || 0) + 1;
+    bucket.userHours[hourKey] = (bucket.userHours[hourKey] || 0) + 1;
 
-    touchSession(charEntry, ts);
+    touchSession(charEntry, ts, false);
     saveStore();
 }
 
@@ -621,6 +675,10 @@ export function saveCharacterScanResult(avatar, name, scanResult) {
         branchCount: toNonNegInt(scanResult.branchCount),
         lastScannedAt: now,
         scanAlgoVersion: toNonNegInt(scanResult.scanAlgoVersion),
+        includeHiddenMessages:
+            typeof scanResult.includeHiddenMessages === 'boolean'
+                ? scanResult.includeHiddenMessages
+                : true,
     };
 
     charEntry.scannedDaily = scanResult.scannedDaily || {};
@@ -675,7 +733,7 @@ export function resetCharacterManualAdjust(avatar) {
 
 /**
  * Persist lightweight diagnostics from the most recent scan run.
- * @param {{ scannedAt?: number, totalFiles: number, succeededFiles: number, failedFiles: Array<object> }} diag
+ * @param {{ scannedAt?: number, totalFiles: number, succeededFiles: number, failedFiles: Array<object>, fileDetails?: Array<object> }} diag
  */
 export function saveScanDiagnostics(diag) {
     const store = getStore();
@@ -688,6 +746,18 @@ export function saveScanDiagnostics(diag) {
                   avatar: String(f?.avatar || ''),
                   charName: String(f?.charName || ''),
                   fileName: String(f?.fileName || ''),
+                  error: String(f?.error || ''),
+              }))
+            : [],
+        fileDetails: Array.isArray(diag?.fileDetails)
+            ? diag.fileDetails.slice(0, 200).map((f) => ({
+                  avatar: String(f?.avatar || ''),
+                  charName: String(f?.charName || ''),
+                  fileName: String(f?.fileName || ''),
+                  rawCount: toNonNegInt(f?.rawCount),
+                  hiddenCount: toNonNegInt(f?.hiddenCount),
+                  effectiveCount: toNonNegInt(f?.effectiveCount),
+                  status: f?.status === 'error' ? 'error' : 'ok',
                   error: String(f?.error || ''),
               }))
             : [],

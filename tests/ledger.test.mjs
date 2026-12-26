@@ -113,6 +113,7 @@ test('2. Cross-file branch deduplication, swipe dedup, undated routing, and comp
     const systemMsg = {
         is_user: false,
         is_system: true,
+        extra: { type: 'system' },
         send_date: 'December 20, 2026 10:01am',
         mes: '[System note]',
     };
@@ -479,7 +480,9 @@ test('5. Time analytics: peak day, cross-month/cross-year streaks, 30-min sessio
         store: mockStore,
     });
     assert.equal(analytics.peakDay.dateKey, '2026-12-25');
-    assert.equal(analytics.peakDay.totalTurns, 25);
+    assert.equal(analytics.peakDay.aiGenerations, 15);
+    assert.equal(analytics.peakDay.totalTurns, 15);
+    assert.equal(analytics.peakDay.totalInteractions, 25);
     assert.equal(analytics.currentStreak.days, 2);
 });
 
@@ -702,4 +705,129 @@ test('9. SCAN_ALGO_VERSION bump forces automatic rescan on old manifest and reco
     const entry = getStore().characters['Upgrade.png'];
     assert.equal(entry.scannedSummary.scanAlgoVersion, SCAN_ALGO_VERSION);
     assert.equal(entry.scannedSummary.effectiveFloors, 4);
+});
+
+test('10. Hidden floors (is_system:true) counted when includeHiddenMessages=true, pure narrator prompt excluded', () => {
+    setupMockSTContext([{ avatar: 'HiddenChar.png', name: 'HiddenChar' }]);
+
+    const messages = [
+        { user_name: 'User', character_name: 'HiddenChar', chat_metadata: {} },
+        { is_user: false, mes: 'Greeting F0' },
+        { is_user: false, is_system: true, extra: { type: 'narrator' }, mes: 'Pure narrator system prompt' },
+    ];
+
+    // 35 dialogue floors: first 31 hidden (is_system: true), last 4 visible
+    for (let f = 1; f <= 35; f++) {
+        messages.push({
+            is_user: f % 2 === 1,
+            is_system: f <= 31,
+            mes: `Floor ${f} dialogue message`,
+        });
+    }
+
+    const withHidden = analyzeCharacterChats([{ fileName: 'hidden_chat.jsonl', messages }], {
+        includeHiddenMessages: true,
+    });
+    assert.equal(withHidden.effectiveFloors, 35, 'All 35 floors (31 hidden + 4 visible) must be counted');
+    assert.equal(withHidden.fileDetails.length, 1);
+    assert.equal(withHidden.fileDetails[0].hiddenCount, 31);
+    assert.equal(withHidden.fileDetails[0].effectiveCount, 35);
+
+    const withoutHidden = analyzeCharacterChats([{ fileName: 'hidden_chat.jsonl', messages }], {
+        includeHiddenMessages: false,
+    });
+    assert.equal(withoutHidden.effectiveFloors, 4, 'Only the 4 unhidden floors should count when disabled');
+    assert.equal(withoutHidden.fileDetails[0].hiddenCount, 31);
+    assert.equal(withoutHidden.fileDetails[0].effectiveCount, 4);
+});
+
+test('11. Unified AI turns metric: peakDay turns strictly equals AI generations <= overview totalGenerations & zero native <select>', () => {
+    setupMockSTContext([{ avatar: 'Unified.png', name: 'Unified' }]);
+    const day1Ts = new Date(2026, 11, 24, 14, 0, 0).getTime();
+    const day2Ts = new Date(2026, 11, 25, 20, 0, 0).getTime();
+
+    // Day 1: 10 user turns, 3 AI normal -> 3 AI turns (13 interactions)
+    for (let i = 0; i < 10; i++) recordUserMessage('Unified.png', 'Unified', day1Ts + i * 1000);
+    for (let i = 0; i < 3; i++) recordGeneration('Unified.png', 'Unified', 'normal', day1Ts + 20_000 + i * 1000);
+
+    // Day 2: 2 user turns, 6 AI generations (4 normal + 2 swipe) -> 6 AI turns (8 interactions)
+    for (let i = 0; i < 2; i++) recordUserMessage('Unified.png', 'Unified', day2Ts + i * 1000);
+    for (let i = 0; i < 4; i++) recordGeneration('Unified.png', 'Unified', 'normal', day2Ts + 10_000 + i * 1000);
+    for (let i = 0; i < 2; i++) recordGeneration('Unified.png', 'Unified', 'swipe', day2Ts + 20_000 + i * 1000);
+
+    const overview = getMergedCharacterSummaries().find((r) => r.avatar === 'Unified.png');
+    const timeStats = computeTimeAnalytics('Unified.png', { nowMs: day2Ts + 3600_000 });
+
+    assert.equal(overview.totalGenerations, 9); // 3 + 6
+    assert.equal(timeStats.peakDay.dateKey, '2026-12-25', 'Peak day must rank by AI generations (6 > 3), not total interactions');
+    assert.equal(timeStats.peakDay.aiGenerations, 6);
+    assert.equal(timeStats.peakDay.totalTurns, 6);
+    assert.equal(timeStats.peakDay.userTurns, 2);
+    assert.equal(timeStats.peakDay.totalInteractions, 8);
+    assert.ok(timeStats.peakDay.aiGenerations <= overview.totalGenerations);
+
+    // Verify no native <select> elements remain in src/ui.js markup
+    const uiSrc = fs
+        .readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/.*$/gm, '');
+    assert.equal(/<select\b/i.test(uiSrc), false, 'src/ui.js must not contain native <select> elements');
+});
+
+test('12. SCAN_ALGO_VERSION === 3 triggers automatic rescan for v2 cached manifest', async () => {
+    assert.equal(SCAN_ALGO_VERSION, 3);
+    const chars = [{ avatar: 'V2Char.png', name: 'V2Char' }];
+    setupMockSTContext(chars);
+
+    saveCharacterScanResult('V2Char.png', 'V2Char', {
+        effectiveFloors: 2,
+        effectiveUserFloors: 1,
+        effectiveAiFloors: 1,
+        effectiveSwipes: 0,
+        totalRawFloors: 2,
+        chatCount: 1,
+        branchCount: 0,
+        scannedAt: 1700000000000,
+        scanAlgoVersion: 2, // Old v2 cache
+        includeHiddenMessages: true,
+        scannedDaily: {},
+        scannedUndated: { userTurns: 1, normal: 1, swipe: 0 },
+        scannedSessions: [],
+        branchTree: null,
+        fileManifest: { 'chat.jsonl': { fileSize: 500, lastMes: '2026-12-20', scannedAt: 1700000000000 } },
+    });
+
+    let getChatCalls = 0;
+    const mockFetch = async (url) => {
+        if (url === '/api/characters/chats') {
+            return {
+                ok: true,
+                json: async () => [{ file_name: 'chat.jsonl', file_size: 500, last_mes: '2026-12-20' }],
+            };
+        }
+        if (url === '/api/chats/get') {
+            getChatCalls += 1;
+            return {
+                ok: true,
+                json: async () => [
+                    { user_name: 'User', character_name: 'V2Char', chat_metadata: {} },
+                    { is_user: true, is_system: true, mes: 'Hidden user 1' },
+                    { is_user: false, is_system: true, mes: 'Hidden AI 1' },
+                    { is_user: true, mes: 'Visible user 2' },
+                    { is_user: false, mes: 'Visible AI 2' },
+                ],
+            };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await scanSingleCharacter(chars[0], {
+        force: false,
+        chatDelayMs: 0,
+        fetchImpl: mockFetch,
+    });
+    assert.equal(res.skipped, false, 'v2 cache must auto-rescan when SCAN_ALGO_VERSION is 3');
+    assert.equal(getChatCalls, 1);
+    assert.equal(getStore().characters['V2Char.png'].scannedSummary.scanAlgoVersion, 3);
+    assert.equal(getStore().characters['V2Char.png'].scannedSummary.effectiveFloors, 4);
 });

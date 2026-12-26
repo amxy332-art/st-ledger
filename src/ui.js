@@ -1,12 +1,13 @@
 /**
- * UI module for st-ledger (Phase 2).
- * Renders the Extensions Drawer entry, global sync badge, and 4-tab statistics modal:
- * 1. 角色总览 (dual-track merged metrics)
- * 2. 时间与纪录 (KPIs, 26/52-week heatmap, 24h bar chart)
+ * UI module for st-ledger (v0.2.2).
+ * Renders the Extensions Drawer entry, global sync badge, custom floating pickers,
+ * and 4-tab statistics modal with:
+ * 1. 角色总览 (ranking #, clickable linked navigation, dual-track merged metrics, manual calibration)
+ * 2. 时间与纪录 (AI-generation-aligned turns KPIs, 26/52-week heatmap, 24h bar chart)
  * 3. 分支图谱 (collapsible compressed Trie branch topology)
- * 4. 数据与扫描 (auto-scan toggle, incremental/force scan with progress, JSON backup/merge)
+ * 4. 数据与扫描 (auto-scan & include-hidden toggles, scan progress, per-file diagnostics, JSON backup/merge)
  *
- * Zero external dependencies; all CSS classes use the .st-ledger- prefix.
+ * Zero external dependencies; zero native <select>; all CSS classes use the .st-ledger- prefix.
  */
 
 import {
@@ -46,6 +47,14 @@ import {
 const DRAWER_ID = 'st-ledger-drawer-root';
 const MODAL_ID = 'st-ledger-modal-backdrop';
 
+const SORT_OPTIONS = [
+    { value: 'totalGenerations', label: '累计真实生成' },
+    { value: 'effectiveFloors', label: '去重有效楼层' },
+    { value: 'userTurns', label: '用户轮次' },
+    { value: 'lastActiveAt', label: '最近活跃' },
+    { value: 'rerollRate', label: '平均重 Roll 率' },
+];
+
 const state = {
     isOpen: false,
     activeTab: 'overview', // 'overview' | 'time' | 'branches' | 'data'
@@ -56,6 +65,8 @@ const state = {
     branchAvatar: '',
     collapsedNodes: new Set(),
     adjustAvatar: null,
+    openPickerId: null, // 'sort' | 'timeChar' | 'branchChar' | null
+    pickerSearch: '',
     statusMessage: null, // { type: 'info' | 'success' | 'error', text: string }
     confirmClearUntil: 0,
     confirmTimer: null,
@@ -63,13 +74,27 @@ const state = {
 
 let uiListenersBound = false;
 let drawerMounted = false;
+let chatChangedBound = false;
 
 /**
- * Mount the Extensions Drawer entry and bind global modal & sync listeners.
+ * Mount the Extensions Drawer entry and bind global modal, sync, and CHAT_CHANGED listeners.
  */
 export function initUI() {
     if (!drawerMounted) {
         drawerMounted = mountDrawerEntry();
+    }
+
+    if (!chatChangedBound) {
+        const context = getSTContext();
+        if (context?.eventSource && context?.event_types?.CHAT_CHANGED) {
+            context.eventSource.on(context.event_types.CHAT_CHANGED, () => {
+                syncContextCharacterSelection();
+                if (state.isOpen && (state.activeTab === 'time' || state.activeTab === 'branches')) {
+                    renderModalBody();
+                }
+            });
+            chatChangedBound = true;
+        }
     }
 
     if (!uiListenersBound) {
@@ -94,7 +119,9 @@ export function initUI() {
 
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && state.isOpen) {
-                if (state.adjustAvatar) {
+                if (state.openPickerId) {
+                    closeActivePicker();
+                } else if (state.adjustAvatar) {
                     closeAdjustDialog();
                 } else {
                     closeModal();
@@ -102,7 +129,29 @@ export function initUI() {
             }
         });
 
+        document.addEventListener('click', (e) => {
+            if (!state.openPickerId) return;
+            if (!e.target.closest('.st-ledger-picker')) {
+                closeActivePicker();
+            }
+        });
+
         uiListenersBound = true;
+    }
+}
+
+/**
+ * Synchronize default character selection for Time & Branch tabs based on current ST chat context.
+ * - Inside a character chat: sync both Time & Branch tabs to that character.
+ * - On ST welcome/home screen (no active character): reset Time tab to 'all'.
+ */
+export function syncContextCharacterSelection() {
+    const current = resolveCurrentContextCharacter();
+    if (current && current.avatar) {
+        state.timeAvatarFilter = current.avatar;
+        state.branchAvatar = current.avatar;
+    } else {
+        state.timeAvatarFilter = 'all';
     }
 }
 
@@ -194,14 +243,18 @@ function updateDrawerSummary() {
 
 /**
  * Open the centered statistics modal.
+ * Automatically syncs Time & Branch default character with current ST chat context.
  * @param {string} [tab]
  */
 export function openModal(tab) {
     if (tab) state.activeTab = tab;
     state.isOpen = true;
     state.adjustAvatar = null;
+    state.openPickerId = null;
+    state.pickerSearch = '';
     state.statusMessage = null;
     resetClearConfirmation();
+    syncContextCharacterSelection();
 
     ensureModalShell();
     const backdrop = document.getElementById(MODAL_ID);
@@ -220,6 +273,8 @@ export function openModal(tab) {
 export function closeModal() {
     state.isOpen = false;
     state.adjustAvatar = null;
+    state.openPickerId = null;
+    state.pickerSearch = '';
     resetClearConfirmation();
     renderAdjustDialog();
     const backdrop = document.getElementById(MODAL_ID);
@@ -285,10 +340,19 @@ function ensureModalShell() {
         if (!btn) return;
         const tab = btn.getAttribute('data-tab');
         if (tab && tab !== state.activeTab) {
+            const prevTab = state.activeTab;
             state.activeTab = tab;
             state.adjustAvatar = null;
+            state.openPickerId = null;
+            state.pickerSearch = '';
             state.statusMessage = null;
             resetClearConfirmation();
+
+            // When manually returning to Overview from Time or Branches, reset temporary single-character drill-down
+            if (tab === 'overview' && (prevTab === 'time' || prevTab === 'branches')) {
+                state.timeAvatarFilter = 'all';
+            }
+
             renderModalTabs();
             renderAdjustDialog();
             const bodyEl = document.getElementById('st-ledger-body');
@@ -407,7 +471,164 @@ function getSelectableCharacters() {
 }
 
 /* ============================================================================
- * Tab 1: 角色总览 (Overview)
+ * Custom Floating Scrollable Picker Component (.st-ledger-picker)
+ * Replaces all native <select> elements for consistent desktop & mobile UI.
+ * ========================================================================== */
+
+function closeActivePicker() {
+    if (!state.openPickerId) return;
+    state.openPickerId = null;
+    state.pickerSearch = '';
+    if (state.isOpen) {
+        renderModalBody();
+    }
+}
+
+/**
+ * Build HTML for a custom floating picker.
+ * @param {{ id: string, options: Array<{ value: string, label: string, sub?: string, pinned?: boolean }>, value: string, placeholder?: string, disabled?: boolean, alignRight?: boolean }} cfg
+ */
+function renderPickerHtml(cfg) {
+    const {
+        id,
+        options = [],
+        value,
+        placeholder = '请选择',
+        disabled = false,
+        alignRight = false,
+    } = cfg;
+    const isOpen = !disabled && state.openPickerId === id;
+    const current = options.find((o) => o.value === value) || options[0] || null;
+    const currentLabel = current ? current.label : placeholder;
+    const showSearch = options.length > 6;
+
+    let filtered = options;
+    if (isOpen && showSearch && state.pickerSearch.trim()) {
+        const q = state.pickerSearch.trim().toLowerCase();
+        filtered = options.filter(
+            (o) =>
+                o.pinned ||
+                o.label.toLowerCase().includes(q) ||
+                (o.sub && o.sub.toLowerCase().includes(q)),
+        );
+    }
+
+    return `
+        <div class="st-ledger-picker ${isOpen ? 'st-ledger-picker-open' : ''}" data-picker-id="${escapeHtml(id)}">
+            <button
+                type="button"
+                class="st-ledger-picker-trigger"
+                data-picker-trigger="${escapeHtml(id)}"
+                aria-haspopup="listbox"
+                aria-expanded="${isOpen ? 'true' : 'false'}"
+                ${disabled ? 'disabled' : ''}
+            >
+                <span class="st-ledger-picker-label">${escapeHtml(currentLabel)}</span>
+                <span class="st-ledger-picker-chevron">▾</span>
+            </button>
+            ${
+                isOpen
+                    ? `<div class="st-ledger-picker-menu ${alignRight ? 'st-ledger-picker-menu-right' : ''}" role="listbox">
+                           ${
+                               showSearch
+                                   ? `<div class="st-ledger-picker-search-wrap">
+                                          <input
+                                              type="search"
+                                              class="st-ledger-picker-search"
+                                              data-picker-search="${escapeHtml(id)}"
+                                              placeholder="筛选角色…"
+                                              value="${escapeHtml(state.pickerSearch)}"
+                                          />
+                                      </div>`
+                                   : ''
+                           }
+                           <div class="st-ledger-picker-list">
+                               ${
+                                   filtered.length === 0
+                                       ? '<div class="st-ledger-picker-empty">无匹配项</div>'
+                                       : filtered
+                                             .map((opt) => {
+                                                 const selected = opt.value === value;
+                                                 return `
+                                                     <button
+                                                         type="button"
+                                                         class="st-ledger-picker-option ${selected ? 'st-ledger-picker-option-selected' : ''} ${opt.pinned ? 'st-ledger-picker-option-pinned' : ''}"
+                                                         data-picker-option="${escapeHtml(id)}"
+                                                         data-picker-value="${escapeHtml(opt.value)}"
+                                                         role="option"
+                                                         aria-selected="${selected ? 'true' : 'false'}"
+                                                     >
+                                                         <span class="st-ledger-picker-option-text">
+                                                             <span>${escapeHtml(opt.label)}</span>
+                                                             ${opt.sub ? `<span class="st-ledger-picker-option-sub">${escapeHtml(opt.sub)}</span>` : ''}
+                                                         </span>
+                                                         <span class="st-ledger-picker-check">${selected ? '✓' : ''}</span>
+                                                     </button>
+                                                 `;
+                                             })
+                                             .join('')
+                               }
+                           </div>
+                       </div>`
+                    : ''
+            }
+        </div>
+    `;
+}
+
+/**
+ * Bind interactive listeners for a custom picker inside a tab container.
+ * @param {HTMLElement} container
+ * @param {string} id
+ * @param {(newValue: string) => void} onSelect
+ */
+function bindPickerEvents(container, id, onSelect) {
+    const pickerEl = container.querySelector(`.st-ledger-picker[data-picker-id="${id}"]`);
+    if (!pickerEl) return;
+
+    pickerEl.querySelector(`[data-picker-trigger="${id}"]`)?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.openPickerId === id) {
+            state.openPickerId = null;
+            state.pickerSearch = '';
+        } else {
+            state.openPickerId = id;
+            state.pickerSearch = '';
+        }
+        renderModalBody();
+        if (state.openPickerId === id) {
+            const searchEl = document.querySelector(`[data-picker-search="${id}"]`);
+            if (searchEl) searchEl.focus();
+        }
+    });
+
+    const searchInput = pickerEl.querySelector(`[data-picker-search="${id}"]`);
+    if (searchInput) {
+        searchInput.addEventListener('click', (e) => e.stopPropagation());
+        searchInput.addEventListener('input', (e) => {
+            state.pickerSearch = e.target.value;
+            renderModalBody();
+            const restored = document.querySelector(`[data-picker-search="${id}"]`);
+            if (restored) {
+                restored.focus();
+                restored.setSelectionRange(restored.value.length, restored.value.length);
+            }
+        });
+    }
+
+    pickerEl.querySelectorAll(`[data-picker-option="${id}"]`).forEach((optBtn) => {
+        optBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const val = optBtn.getAttribute('data-picker-value');
+            state.openPickerId = null;
+            state.pickerSearch = '';
+            onSelect(val ?? '');
+        });
+    });
+}
+
+/* ============================================================================
+ * Tab 1: 角色总览 (Overview with Ranking #, Click-to-Jump & Calibration)
  * ========================================================================== */
 
 function renderOverviewTab(container) {
@@ -460,14 +681,13 @@ function renderOverviewTab(container) {
                 value="${escapeHtml(state.searchQuery)}"
             />
             <div class="st-ledger-toolbar-right">
-                <label class="st-ledger-select-label" for="st-ledger-sort">排序</label>
-                <select id="st-ledger-sort" class="st-ledger-select">
-                    <option value="totalGenerations" ${state.sortBy === 'totalGenerations' ? 'selected' : ''}>累计真实生成</option>
-                    <option value="effectiveFloors" ${state.sortBy === 'effectiveFloors' ? 'selected' : ''}>去重有效楼层</option>
-                    <option value="userTurns" ${state.sortBy === 'userTurns' ? 'selected' : ''}>用户轮次</option>
-                    <option value="lastActiveAt" ${state.sortBy === 'lastActiveAt' ? 'selected' : ''}>最近活跃</option>
-                    <option value="rerollRate" ${state.sortBy === 'rerollRate' ? 'selected' : ''}>平均重 Roll 率</option>
-                </select>
+                <span class="st-ledger-select-label">排序</span>
+                ${renderPickerHtml({
+                    id: 'sort',
+                    options: SORT_OPTIONS,
+                    value: state.sortBy,
+                    alignRight: true,
+                })}
             </div>
         </section>
 
@@ -487,6 +707,7 @@ function renderOverviewTab(container) {
                         <table class="st-ledger-table">
                             <thead>
                                 <tr>
+                                    <th class="st-ledger-col-rank">#</th>
                                     <th class="st-ledger-col-char">角色</th>
                                     <th class="st-ledger-col-num">真实生成</th>
                                     <th class="st-ledger-col-num">用户轮次</th>
@@ -502,7 +723,7 @@ function renderOverviewTab(container) {
                                 </tr>
                             </thead>
                             <tbody>
-                                ${rows.map(renderCharacterRow).join('')}
+                                ${rows.map((row, idx) => renderCharacterRow(row, idx + 1)).join('')}
                             </tbody>
                         </table>
                    </div>`
@@ -522,22 +743,40 @@ function renderOverviewTab(container) {
         });
     }
 
-    const sortSelect = container.querySelector('#st-ledger-sort');
-    if (sortSelect) {
-        sortSelect.addEventListener('change', (e) => {
-            state.sortBy = e.target.value;
-            renderOverviewTab(container);
-        });
-    }
+    bindPickerEvents(container, 'sort', (newSort) => {
+        state.sortBy = newSort;
+        renderOverviewTab(container);
+    });
 
     container.querySelector('.st-ledger-table')?.addEventListener('click', (e) => {
-        const btn = e.target.closest('.st-ledger-row-action-btn');
-        if (!btn) return;
-        const avatar = btn.getAttribute('data-adjust-avatar');
-        if (avatar) {
-            openAdjustDialog(avatar);
+        const adjustBtn = e.target.closest('.st-ledger-row-action-btn');
+        if (adjustBtn) {
+            const avatar = adjustBtn.getAttribute('data-adjust-avatar');
+            if (avatar) openAdjustDialog(avatar);
+            return;
+        }
+
+        const charLink = e.target.closest('.st-ledger-char-link');
+        if (charLink) {
+            const avatar = charLink.getAttribute('data-jump-avatar');
+            if (avatar) jumpToCharacterTimeView(avatar);
         }
     });
+}
+
+function jumpToCharacterTimeView(avatar) {
+    state.timeAvatarFilter = avatar;
+    state.branchAvatar = avatar;
+    state.activeTab = 'time';
+    state.adjustAvatar = null;
+    state.openPickerId = null;
+    state.pickerSearch = '';
+    state.statusMessage = null;
+    renderModalTabs();
+    renderAdjustDialog();
+    const bodyEl = document.getElementById('st-ledger-body');
+    if (bodyEl) bodyEl.scrollTop = 0;
+    renderModalBody();
 }
 
 function sortCharacterRows(rows, sortBy) {
@@ -585,19 +824,35 @@ function buildAdjustTooltip(adj) {
     return parts.join(' · ') || '已手动校准';
 }
 
-function renderCharacterRow(row) {
+function renderCharacterRow(row, rank) {
     const effectiveDisplay = row.effectiveFloors !== null ? formatNumber(row.effectiveFloors) : '—';
     const branchDisplay = row.branchCount !== null ? formatNumber(row.branchCount) : '—';
     const rerollDisplay = row.rerollRate !== null ? `${row.rerollRate.toFixed(2)}x` : '—';
     const calibratedBadge = row.hasManualAdjust
         ? `<span class="st-ledger-calibrated-tag" title="${escapeHtml(buildAdjustTooltip(row.manualAdjust))}">已校准</span>`
         : '';
+    const rankClass =
+        rank === 1
+            ? 'st-ledger-rank-badge st-ledger-rank-1'
+            : rank === 2
+              ? 'st-ledger-rank-badge st-ledger-rank-2'
+              : rank === 3
+                ? 'st-ledger-rank-badge st-ledger-rank-3'
+                : 'st-ledger-rank-num';
 
     return `
         <tr>
+            <td class="st-ledger-col-rank">
+                <span class="${rankClass}">${rank}</span>
+            </td>
             <td class="st-ledger-col-char">
                 <div class="st-ledger-char-title-row">
-                    <div class="st-ledger-char-name">${escapeHtml(row.name)}</div>
+                    <button
+                        type="button"
+                        class="st-ledger-char-link"
+                        data-jump-avatar="${escapeHtml(row.avatar)}"
+                        title="点击查看「${escapeHtml(row.name)}」的时间纪录与分支图谱"
+                    >${escapeHtml(row.name)}</button>
                     ${calibratedBadge}
                 </div>
                 <div class="st-ledger-char-avatar" title="${escapeHtml(row.avatar)}">${escapeHtml(row.avatar)}</div>
@@ -626,6 +881,7 @@ function renderCharacterRow(row) {
 
 function openAdjustDialog(avatar) {
     state.adjustAvatar = avatar;
+    state.openPickerId = null;
     renderAdjustDialog();
 }
 
@@ -770,7 +1026,7 @@ function renderAdjustDialog() {
 }
 
 /* ============================================================================
- * Tab 2: 时间与纪录 (Time, Streaks, Sessions, Heatmap & 24h Distribution)
+ * Tab 2: 时间与纪录 (Unified AI Turns Metric, Heatmap & 24h Distribution)
  * ========================================================================== */
 
 function renderTimeTab(container) {
@@ -788,13 +1044,22 @@ function renderTimeTab(container) {
         state.timeAvatarFilter = 'all';
     }
 
+    const pickerOptions = [
+        { value: 'all', label: '全部角色', pinned: true },
+        ...recordedChars.map((c) => ({
+            value: c.avatar,
+            label: c.name || c.avatar,
+            sub: c.avatar !== c.name ? c.avatar : '',
+        })),
+    ];
+
     const analytics = computeTimeAnalytics(state.timeAvatarFilter, {
         weeks: state.heatmapWeeks,
     });
 
-    const peakVal = analytics.peakDay ? `${formatNumber(analytics.peakDay.totalTurns)} 轮` : '—';
+    const peakVal = analytics.peakDay ? `${formatNumber(analytics.peakDay.aiGenerations)} 轮` : '—';
     const peakSub = analytics.peakDay
-        ? `${analytics.peakDay.dateKey} · 用户 ${analytics.peakDay.userTurns} / AI ${analytics.peakDay.aiGenerations}`
+        ? `${analytics.peakDay.dateKey} · 用户 ${formatNumber(analytics.peakDay.userTurns)} / AI ${formatNumber(analytics.peakDay.aiGenerations)}（共 ${formatNumber(analytics.peakDay.totalInteractions)} 条交互）`
         : '暂无记录';
 
     const longestStreakVal = `${formatNumber(analytics.longestStreak.days)} 天`;
@@ -811,27 +1076,18 @@ function renderTimeTab(container) {
         ? formatDuration(analytics.longestDurationSession.durationMs)
         : '—';
     const sessionSub = analytics.longestDurationSession
-        ? `${analytics.longestDurationSession.dateKey} · ${formatNumber(analytics.longestDurationSession.turns)} 轮` +
-          (analytics.maxTurnsSession && analytics.maxTurnsSession.turns > analytics.longestDurationSession.turns
-              ? `（最高 ${formatNumber(analytics.maxTurnsSession.turns)} 轮）`
-              : '')
+        ? `${analytics.longestDurationSession.dateKey} · AI ${formatNumber(analytics.longestDurationSession.aiTurns)} 轮 / 共 ${formatNumber(analytics.longestDurationSession.turns)} 条交互`
         : '间隔 ≤ 30 分钟视为连聊';
 
     container.innerHTML = `
         <section class="st-ledger-toolbar">
             <div class="st-ledger-toolbar-left">
-                <label class="st-ledger-select-label" for="st-ledger-time-char">统计范围</label>
-                <select id="st-ledger-time-char" class="st-ledger-select">
-                    <option value="all" ${state.timeAvatarFilter === 'all' ? 'selected' : ''}>全部角色</option>
-                    ${recordedChars
-                        .map(
-                            (c) =>
-                                `<option value="${escapeHtml(c.avatar)}" ${
-                                    state.timeAvatarFilter === c.avatar ? 'selected' : ''
-                                }>${escapeHtml(c.name || c.avatar)}</option>`,
-                        )
-                        .join('')}
-                </select>
+                <span class="st-ledger-select-label">统计范围</span>
+                ${renderPickerHtml({
+                    id: 'timeChar',
+                    options: pickerOptions,
+                    value: state.timeAvatarFilter,
+                })}
             </div>
             <div class="st-ledger-toolbar-right">
                 <div class="st-ledger-segmented" role="group" aria-label="热力图时间范围">
@@ -842,7 +1098,7 @@ function renderTimeTab(container) {
         </section>
 
         <section class="st-ledger-kpi-grid">
-            <div class="st-ledger-kpi-card">
+            <div class="st-ledger-kpi-card" title="${escapeHtml(peakSub)}">
                 <div class="st-ledger-kpi-label">单日最高聊天</div>
                 <div class="st-ledger-kpi-value">${peakVal}</div>
                 <div class="st-ledger-kpi-sub">${escapeHtml(peakSub)}</div>
@@ -857,7 +1113,7 @@ function renderTimeTab(container) {
                 <div class="st-ledger-kpi-value">${currentStreakVal}</div>
                 <div class="st-ledger-kpi-sub">${escapeHtml(currentStreakSub)}</div>
             </div>
-            <div class="st-ledger-kpi-card">
+            <div class="st-ledger-kpi-card" title="${escapeHtml(sessionSub)}">
                 <div class="st-ledger-kpi-label">最长单次沉浸连聊</div>
                 <div class="st-ledger-kpi-value st-ledger-kpi-sm">${escapeHtml(sessionVal)}</div>
                 <div class="st-ledger-kpi-sub">${escapeHtml(sessionSub)}</div>
@@ -868,7 +1124,7 @@ function renderTimeTab(container) {
             <div class="st-ledger-panel-header">
                 <div>
                     <h3 class="st-ledger-section-title">活跃热力图（近 ${analytics.heatmap.weeks} 周）</h3>
-                    <p class="st-ledger-section-desc">共 ${formatNumber(analytics.heatmap.totalActiveDays)} 个活跃日 · 悬浮格子查看当日明细</p>
+                    <p class="st-ledger-section-desc">按 AI 真实生成轮次分级 · 共 ${formatNumber(analytics.heatmap.totalActiveDays)} 个活跃日 · 悬浮查看明细</p>
                 </div>
                 <div class="st-ledger-heatmap-legend">
                     <span>少</span>
@@ -890,8 +1146,8 @@ function renderTimeTab(container) {
                     <p class="st-ledger-section-desc">
                         ${
                             analytics.hourly.total > 0
-                                ? `累计 ${formatNumber(analytics.hourly.total)} 次带时间戳交互 · 峰值时段：${analytics.hourly.peakHours.join('、')}`
-                                : '暂无带有效时间戳的交互记录'
+                                ? `累计 ${formatNumber(analytics.hourly.total)} 轮带时间戳 AI 生成 · 峰值时段：${analytics.hourly.peakHours.join('、')}`
+                                : '暂无带有效时间戳的 AI 生成记录'
                         }
                     </p>
                 </div>
@@ -900,8 +1156,11 @@ function renderTimeTab(container) {
         </section>
     `;
 
-    container.querySelector('#st-ledger-time-char')?.addEventListener('change', (e) => {
-        state.timeAvatarFilter = e.target.value;
+    bindPickerEvents(container, 'timeChar', (val) => {
+        state.timeAvatarFilter = val || 'all';
+        if (val && val !== 'all') {
+            state.branchAvatar = val;
+        }
         renderTimeTab(container);
     });
 
@@ -931,8 +1190,8 @@ function renderHeatmapHtml(heatmap) {
                         return '<span class="st-ledger-hm-cell st-ledger-hm-future"></span>';
                     }
                     const tip =
-                        cell.count > 0
-                            ? `${cell.dateKey}：共 ${cell.count} 轮（用户 ${cell.userTurns} · AI ${cell.aiGenerations}）`
+                        cell.totalInteractions > 0
+                            ? `${cell.dateKey}：AI ${cell.aiGenerations} 轮 · 用户 ${cell.userTurns} 条（共 ${cell.totalInteractions} 条交互）`
                             : `${cell.dateKey}：无记录`;
                     return `<span class="st-ledger-hm-cell st-ledger-hm-l${cell.level}" title="${escapeHtml(tip)}"></span>`;
                 })
@@ -968,8 +1227,8 @@ function renderHeatmapHtml(heatmap) {
 function renderHourlyChartHtml(hourly) {
     const barsHtml = hourly.buckets
         .map((b) => {
-            const height = b.count > 0 ? Math.max(4, Math.round(b.heightPct)) : 0;
-            const tip = `${b.label}–${b.shortLabel}:59 · ${formatNumber(b.count)} 次 (${b.pct.toFixed(1)}%)`;
+            const height = b.aiCount > 0 ? Math.max(4, Math.round(b.heightPct)) : 0;
+            const tip = `${b.label}–${b.shortLabel}:59 · AI ${formatNumber(b.aiCount)} 轮 (${b.pct.toFixed(1)}%) · 用户 ${formatNumber(b.userCount)} 条`;
             const peakClass = b.isPeak ? 'st-ledger-bar-peak' : '';
             return `
                 <div class="st-ledger-bar-col" title="${escapeHtml(tip)}">
@@ -994,7 +1253,6 @@ function renderBranchesTab(container) {
     const store = getStore();
     const scan = getScanState();
 
-    // Pick default character if none selected yet
     if (!state.branchAvatar || !selectable.some((c) => c.avatar === state.branchAvatar)) {
         const current = resolveCurrentContextCharacter();
         if (current && selectable.some((c) => c.avatar === current.avatar)) {
@@ -1011,6 +1269,12 @@ function renderBranchesTab(container) {
     const tree = entry?.branchTree || null;
     const stats = tree?.stats || null;
 
+    const pickerOptions = selectable.map((c) => ({
+        value: c.avatar,
+        label: `${c.name}${c.hasScan ? '' : ' (未扫描)'}`,
+        sub: c.avatar !== c.name ? c.avatar : '',
+    }));
+
     const statusBanner = state.statusMessage
         ? `<div class="st-ledger-banner st-ledger-banner-${escapeHtml(state.statusMessage.type)}">
                 ${escapeHtml(state.statusMessage.text)}
@@ -1021,21 +1285,14 @@ function renderBranchesTab(container) {
         ${statusBanner}
         <section class="st-ledger-toolbar">
             <div class="st-ledger-toolbar-left">
-                <label class="st-ledger-select-label" for="st-ledger-branch-char">选择角色</label>
-                <select id="st-ledger-branch-char" class="st-ledger-select" ${selectable.length === 0 ? 'disabled' : ''}>
-                    ${
-                        selectable.length === 0
-                            ? '<option value="">暂无可用角色</option>'
-                            : selectable
-                                  .map(
-                                      (c) =>
-                                          `<option value="${escapeHtml(c.avatar)}" ${
-                                              state.branchAvatar === c.avatar ? 'selected' : ''
-                                          }>${escapeHtml(c.name)}${c.hasScan ? '' : ' (未扫描)'}</option>`,
-                                  )
-                                  .join('')
-                    }
-                </select>
+                <span class="st-ledger-select-label">选择角色</span>
+                ${renderPickerHtml({
+                    id: 'branchChar',
+                    options: pickerOptions,
+                    value: state.branchAvatar,
+                    placeholder: '暂无可用角色',
+                    disabled: selectable.length === 0,
+                })}
             </div>
             <div class="st-ledger-toolbar-right">
                 <button
@@ -1098,8 +1355,9 @@ function renderBranchesTab(container) {
         }
     `;
 
-    container.querySelector('#st-ledger-branch-char')?.addEventListener('change', (e) => {
-        state.branchAvatar = e.target.value;
+    bindPickerEvents(container, 'branchChar', (val) => {
+        state.branchAvatar = val;
+        if (val) state.timeAvatarFilter = val;
         state.statusMessage = null;
         renderBranchesTab(container);
     });
@@ -1214,7 +1472,7 @@ function renderBranchNodeHtml(node, nodeId, depth) {
 }
 
 /* ============================================================================
- * Tab 4: 数据与扫描 (Auto-Scan Toggle, Manual Scans, JSON Export/Merge, Clear)
+ * Tab 4: 数据与扫描 (Toggles, Manual Scans, Per-File Diagnostics, JSON Backup)
  * ========================================================================== */
 
 function renderDataTab(container) {
@@ -1240,7 +1498,7 @@ function renderDataTab(container) {
                 <div>
                     <h3 class="st-ledger-section-title">历史记录扫描与后台同步</h3>
                     <p class="st-ledger-section-desc">
-                        按文件大小与最后消息时间增量比对，仅扫描有变动的角色，跨文件 FNV-1a 去重防止开分支重算。
+                        按文件大小与最后消息时间增量比对，仅扫描有变动的角色，跨文件全正文指纹去重防止开分支重算。
                     </p>
                 </div>
             </div>
@@ -1253,6 +1511,16 @@ function renderDataTab(container) {
                     ${settings.autoScanOnStartup ? 'checked' : ''}
                 />
                 <span>酒馆启动时自动后台增量同步（延迟 3 秒限速执行）</span>
+            </label>
+
+            <label class="st-ledger-toggle-row">
+                <input
+                    type="checkbox"
+                    id="st-ledger-hidden-toggle"
+                    class="st-ledger-checkbox"
+                    ${settings.includeHiddenMessages ? 'checked' : ''}
+                />
+                <span>计入已隐藏楼层（兼容 <code>/hide</code> 与记忆总结扩展自动隐藏的旧章节）</span>
             </label>
 
             <div class="st-ledger-actions-row">
@@ -1337,6 +1605,15 @@ function renderDataTab(container) {
 
     container.querySelector('#st-ledger-autoscan-toggle')?.addEventListener('change', (e) => {
         updateSettings({ autoScanOnStartup: Boolean(e.target.checked) });
+    });
+
+    container.querySelector('#st-ledger-hidden-toggle')?.addEventListener('change', (e) => {
+        updateSettings({ includeHiddenMessages: Boolean(e.target.checked) });
+        state.statusMessage = {
+            type: 'info',
+            text: '已更新隐藏楼层统计设置，点击「全角色增量同步」或「扫描当前角色」即可按新口径重新计算。',
+        };
+        renderModalBody();
     });
 
     container.querySelector('#st-ledger-scan-current')?.addEventListener('click', async () => {
@@ -1491,6 +1768,79 @@ function handleClearClick() {
     }, 6000);
 
     renderModalBody();
+}
+
+function renderScanDiagnosticsHtml(diag) {
+    if (!diag) return '';
+    const failed = Array.isArray(diag.failedFiles) ? diag.failedFiles : [];
+    const details = Array.isArray(diag.fileDetails) ? diag.fileDetails : [];
+
+    const failedHtml =
+        failed.length > 0
+            ? `<ul class="st-ledger-diag-list">
+                   ${failed
+                       .map(
+                           (f) =>
+                               `<li><strong>${escapeHtml(f.charName || f.avatar)}</strong> · ${escapeHtml(f.fileName)}：${escapeHtml(f.error)}</li>`,
+                       )
+                       .join('')}
+               </ul>`
+            : '';
+
+    const detailsHtml =
+        details.length > 0
+            ? `<details class="st-ledger-diag-details">
+                   <summary class="st-ledger-diag-details-toggle">查看角色文件明细诊断（${formatNumber(details.length)} 项）</summary>
+                   <div class="st-ledger-diag-table-wrap">
+                       <table class="st-ledger-diag-table">
+                           <thead>
+                               <tr>
+                                   <th>角色</th>
+                                   <th>聊天文件</th>
+                                   <th class="st-ledger-col-num">原始行</th>
+                                   <th class="st-ledger-col-num">隐藏楼层</th>
+                                   <th class="st-ledger-col-num">计入有效</th>
+                                   <th>状态</th>
+                               </tr>
+                           </thead>
+                           <tbody>
+                               ${details
+                                   .map(
+                                       (d) => `
+                                   <tr>
+                                       <td>${escapeHtml(d.charName || d.avatar)}</td>
+                                       <td title="${escapeHtml(d.fileName)}">${escapeHtml(d.fileName)}</td>
+                                       <td class="st-ledger-col-num">${formatNumber(d.rawCount)}</td>
+                                       <td class="st-ledger-col-num">${formatNumber(d.hiddenCount)}</td>
+                                       <td class="st-ledger-col-num">${formatNumber(d.effectiveCount)}</td>
+                                       <td class="${d.status === 'error' ? 'st-ledger-diag-error-count' : 'st-ledger-muted'}" title="${escapeHtml(d.error || '')}">
+                                           ${d.status === 'error' ? '失败' : '正常'}
+                                       </td>
+                                   </tr>
+                               `,
+                                   )
+                                   .join('')}
+                           </tbody>
+                       </table>
+                   </div>
+               </details>`
+            : '';
+
+    return `
+        <div class="st-ledger-diag-box">
+            <div class="st-ledger-diag-summary">
+                <span>扫描诊断（${formatDateTime(diag.scannedAt)}）</span>
+                <span>成功 <strong>${formatNumber(diag.succeededFiles)}</strong> / ${formatNumber(diag.totalFiles)} 个文件</span>
+                ${
+                    failed.length > 0
+                        ? `<span class="st-ledger-diag-error-count">失败 ${formatNumber(failed.length)} 个</span>`
+                        : '<span class="st-ledger-muted">全部读取正常</span>'
+                }
+            </div>
+            ${failedHtml}
+            ${detailsHtml}
+        </div>
+    `;
 }
 
 function resetClearConfirmation() {

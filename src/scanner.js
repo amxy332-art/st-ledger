@@ -23,7 +23,9 @@ import {
 } from './utils.js';
 
 export const SCANNER_PHASE = 2;
-export const SCAN_ALGO_VERSION = 2;
+export const SCAN_ALGO_VERSION = 3;
+
+const PURE_SYSTEM_EXTRA_TYPES = new Set(['narrator', 'comment', 'scenario', 'welcome', 'system']);
 
 const DEFAULT_LIST_DELAY_MS = 60;
 const DEFAULT_CHAT_DELAY_MS = 80;
@@ -193,9 +195,12 @@ export function isManifestUnchanged(
     newManifest,
     lastScannedAt = 0,
     storedAlgoVersion = 0,
+    storedIncludeHidden = true,
+    currentIncludeHidden = true,
 ) {
     if (!lastScannedAt || lastScannedAt <= 0) return false;
     if ((Number(storedAlgoVersion) || 0) < SCAN_ALGO_VERSION) return false;
+    if (Boolean(storedIncludeHidden) !== Boolean(currentIncludeHidden)) return false;
 
     const oldKeys = Object.keys(oldManifest || {});
     const newKeys = Object.keys(newManifest || {});
@@ -228,24 +233,65 @@ export function isChatMetadataHeader(item) {
 }
 
 /**
- * Build deduplicated sessions ({ start, end, turns }) from sorted epoch timestamps.
- * @param {number[]} timestamps
- * @returns {Array<{ start: number, end: number, turns: number }>}
+ * Detect whether a chat entry is a true non-dialogue system prompt/note
+ * (as opposed to a normal user/AI message hidden via /hide or summary plugins).
+ * @param {any} msg
+ * @returns {boolean}
  */
-export function compressTimestampsToSessions(timestamps) {
-    if (!Array.isArray(timestamps) || timestamps.length === 0) return [];
-    const sorted = timestamps.filter((t) => Number.isFinite(t) && t > 0).sort((a, b) => a - b);
-    if (sorted.length === 0) return [];
+export function isPureSystemPrompt(msg) {
+    if (!msg || typeof msg !== 'object') return true;
+    const extraType = typeof msg.extra?.type === 'string' ? msg.extra.type.trim().toLowerCase() : '';
+    if (extraType && PURE_SYSTEM_EXTRA_TYPES.has(extraType)) {
+        return true;
+    }
+    const hasText = typeof msg.mes === 'string' && normalizeText(msg.mes).length > 0;
+    const hasValidSwipe =
+        Array.isArray(msg.swipes) &&
+        msg.swipes.some((s) => typeof s === 'string' && normalizeText(s).length > 0);
+    return !hasText && !hasValidSwipe;
+}
 
-    const sessions = [{ start: sorted[0], end: sorted[0], turns: 1 }];
-    for (let i = 1; i < sorted.length; i++) {
-        const ts = sorted[i];
+/**
+ * Build deduplicated sessions ({ start, end, turns, aiTurns }) from sorted timestamp events.
+ * Accepts either numbers (legacy) or { ts, isAi } event objects.
+ * @param {Array<number | { ts: number, isAi: boolean }>} events
+ * @returns {Array<{ start: number, end: number, turns: number, aiTurns: number }>}
+ */
+export function compressTimestampsToSessions(events) {
+    if (!Array.isArray(events) || events.length === 0) return [];
+    const normalized = [];
+    for (const item of events) {
+        if (typeof item === 'number') {
+            if (Number.isFinite(item) && item > 0) normalized.push({ ts: item, isAi: true });
+        } else if (item && Number.isFinite(item.ts) && item.ts > 0) {
+            normalized.push({ ts: item.ts, isAi: Boolean(item.isAi) });
+        }
+    }
+    if (normalized.length === 0) return [];
+    normalized.sort((a, b) => a.ts - b.ts);
+
+    const sessions = [
+        {
+            start: normalized[0].ts,
+            end: normalized[0].ts,
+            turns: 1,
+            aiTurns: normalized[0].isAi ? 1 : 0,
+        },
+    ];
+    for (let i = 1; i < normalized.length; i++) {
+        const ev = normalized[i];
         const cur = sessions[sessions.length - 1];
-        if (ts - cur.end <= SESSION_GAP_MS) {
-            cur.end = ts;
+        if (ev.ts - cur.end <= SESSION_GAP_MS) {
+            cur.end = ev.ts;
             cur.turns += 1;
+            if (ev.isAi) cur.aiTurns += 1;
         } else {
-            sessions.push({ start: ts, end: ts, turns: 1 });
+            sessions.push({
+                start: ev.ts,
+                end: ev.ts,
+                turns: 1,
+                aiTurns: ev.isAi ? 1 : 0,
+            });
         }
     }
     return sessions;
@@ -267,19 +313,26 @@ export function buildMessageFingerprint(floor, isUser, normText) {
 /**
  * Pure core analyzer: deduplicates messages & swipes strictly ACROSS branched chat files
  * (never deduplicating distinct floors within the same file), builds daily/hourly buckets,
- * sessions, and a compressed branch Trie.
+ * sessions, per-file diagnostics, and a compressed branch Trie.
  * All raw hashes remain strictly in memory and are discarded on return.
  *
  * @param {Array<{ fileName: string, lastMes?: string|number, messages: Array<object> }>} chatRecords
+ * @param {{ includeHiddenMessages?: boolean }} [options]
  * @returns {object}
  */
-export function analyzeCharacterChats(chatRecords) {
+export function analyzeCharacterChats(chatRecords, options = {}) {
+    const includeHiddenMessages =
+        typeof options.includeHiddenMessages === 'boolean'
+            ? options.includeHiddenMessages
+            : getSettings().includeHiddenMessages;
+
     // Only contains fingerprints from PREVIOUSLY processed chat files (guarantees zero intra-file dedup)
     const seenAcrossFiles = new Set();
     const seenSwipesAcrossFiles = new Set();
-    const dedupTimestamps = [];
+    const dedupEvents = [];
     const scannedDaily = {};
     const scannedUndated = { userTurns: 0, normal: 0, swipe: 0 };
+    const fileDetails = [];
 
     let effectiveUserFloors = 0;
     let effectiveAiFloors = 0;
@@ -293,35 +346,60 @@ export function analyzeCharacterChats(chatRecords) {
         const dateKey = toLocalDateKey(ts);
         const hourKey = toLocalHourKey(ts);
         if (!scannedDaily[dateKey]) {
-            scannedDaily[dateKey] = { userTurns: 0, normal: 0, swipe: 0, hours: {} };
+            scannedDaily[dateKey] = {
+                userTurns: 0,
+                normal: 0,
+                swipe: 0,
+                hours: {},
+                aiHours: {},
+                userHours: {},
+            };
         }
-        scannedDaily[dateKey][field] += 1;
-        scannedDaily[dateKey].hours[hourKey] = (scannedDaily[dateKey].hours[hourKey] || 0) + 1;
-        dedupTimestamps.push(ts);
+        const day = scannedDaily[dateKey];
+        day[field] += 1;
+        day.hours[hourKey] = (day.hours[hourKey] || 0) + 1;
+        const isAi = field !== 'userTurns';
+        if (isAi) {
+            day.aiHours[hourKey] = (day.aiHours[hourKey] || 0) + 1;
+        } else {
+            day.userHours[hourKey] = (day.userHours[hourKey] || 0) + 1;
+        }
+        dedupEvents.push({ ts, isAi });
         if (ts > maxLastActiveAt) maxLastActiveAt = ts;
     }
 
     for (const record of chatRecords) {
         const rawMessages = Array.isArray(record.messages) ? record.messages : [];
-        if (rawMessages.length === 0) continue;
-
         let startIdx = 0;
-        if (isChatMetadataHeader(rawMessages[0])) {
+        if (rawMessages.length > 0 && isChatMetadataHeader(rawMessages[0])) {
             startIdx = 1;
         }
 
+        const rawCount = Math.max(0, rawMessages.length - startIdx);
+        let hiddenCount = 0;
         const cleaned = [];
+
         for (let i = startIdx; i < rawMessages.length; i++) {
             const msg = rawMessages[i];
-            if (!msg || typeof msg !== 'object') continue;
-            if (msg.is_system === true) continue;
-            const hasMes = typeof msg.mes === 'string';
-            const hasSwipes = Array.isArray(msg.swipes) && msg.swipes.length > 0;
-            if (!hasMes && !hasSwipes) continue;
+            if (isPureSystemPrompt(msg)) continue;
+            if (msg.is_system === true) {
+                hiddenCount += 1;
+                if (!includeHiddenMessages) continue;
+            }
             cleaned.push(msg);
         }
 
-        if (cleaned.length === 0) continue;
+        if (cleaned.length === 0) {
+            fileDetails.push({
+                fileName: String(record.fileName || ''),
+                rawCount,
+                hiddenCount,
+                effectiveCount: 0,
+                status: 'ok',
+                error: '',
+            });
+            continue;
+        }
 
         const hasGreeting = !cleaned[0].is_user;
         const sequence = [];
@@ -329,6 +407,7 @@ export function analyzeCharacterChats(chatRecords) {
         const fileSwipeFps = [];
         let chatLastTs = parseSTDate(record.lastMes) || 0;
         let chatNonGreetingFloors = 0;
+        let fileEffectiveAdded = 0;
 
         for (let idx = 0; idx < cleaned.length; idx++) {
             const msg = cleaned[idx];
@@ -370,6 +449,7 @@ export function analyzeCharacterChats(chatRecords) {
 
             // Strictly cross-file deduplication: only skip if already seen in an EARLIER file
             if (!seenAcrossFiles.has(fp)) {
+                fileEffectiveAdded += 1;
                 if (isUser) {
                     effectiveUserFloors += 1;
                     if (parsedTs) {
@@ -419,6 +499,15 @@ export function analyzeCharacterChats(chatRecords) {
             maxLastActiveAt = chatLastTs;
         }
 
+        fileDetails.push({
+            fileName: String(record.fileName || ''),
+            rawCount,
+            hiddenCount,
+            effectiveCount: fileEffectiveAdded,
+            status: 'ok',
+            error: '',
+        });
+
         chatSequences.push({
             fileName: stripJsonlExt(record.fileName),
             lastActiveAt: chatLastTs,
@@ -429,7 +518,7 @@ export function analyzeCharacterChats(chatRecords) {
 
     const effectiveFloors = effectiveUserFloors + effectiveAiFloors;
     const branchTree = buildCompressedBranchTree(chatSequences, totalRawFloors, effectiveFloors);
-    const scannedSessions = compressTimestampsToSessions(dedupTimestamps);
+    const scannedSessions = compressTimestampsToSessions(dedupEvents);
 
     return {
         effectiveFloors,
@@ -440,10 +529,12 @@ export function analyzeCharacterChats(chatRecords) {
         chatCount: chatRecords.length,
         branchCount: branchTree.stats.branchPoints,
         lastActiveAt: maxLastActiveAt,
+        includeHiddenMessages,
         scannedDaily,
         scannedUndated,
         scannedSessions,
         branchTree,
+        fileDetails,
     };
 }
 
@@ -610,30 +701,46 @@ export async function scanSingleCharacter(character, opts = {}) {
 
     const avatar = character?.avatar;
     const name = character?.name || avatar;
-    if (!avatar) return { skipped: true, avatar: '', totalFiles: 0, succeededFiles: 0, failedFiles: [] };
+    if (!avatar) {
+        return { skipped: true, avatar: '', totalFiles: 0, succeededFiles: 0, failedFiles: [], fileDetails: [] };
+    }
 
     const chatList = await fetchCharacterChats(avatar, { fetchImpl, headers });
     const now = Date.now();
     const nextManifest = buildFileManifest(chatList, now);
 
     const store = getStore();
+    const currentIncludeHidden = getSettings().includeHiddenMessages;
     const existing = store.characters[avatar];
     const oldManifest = existing?.fileManifest || {};
     const lastScannedAt = existing?.scannedSummary?.lastScannedAt || 0;
     const storedAlgoVersion = existing?.scannedSummary?.scanAlgoVersion || 0;
+    const storedIncludeHidden = existing?.scannedSummary?.includeHiddenMessages;
 
-    if (!force && isManifestUnchanged(oldManifest, nextManifest, lastScannedAt, storedAlgoVersion)) {
+    if (
+        !force &&
+        isManifestUnchanged(
+            oldManifest,
+            nextManifest,
+            lastScannedAt,
+            storedAlgoVersion,
+            storedIncludeHidden,
+            currentIncludeHidden,
+        )
+    ) {
         return {
             skipped: true,
             avatar,
             totalFiles: chatList.length,
             succeededFiles: chatList.length,
             failedFiles: [],
+            fileDetails: [],
         };
     }
 
     const chatRecords = [];
     const failedFiles = [];
+    const failedFileDetails = [];
     const succeededManifest = {};
 
     for (let i = 0; i < chatList.length; i++) {
@@ -645,6 +752,7 @@ export async function scanSingleCharacter(character, opts = {}) {
                 totalFiles: chatList.length,
                 succeededFiles: chatRecords.length,
                 failedFiles,
+                fileDetails: failedFileDetails,
             };
         }
         const item = chatList[i];
@@ -668,6 +776,16 @@ export async function scanSingleCharacter(character, opts = {}) {
                 fileName: String(item.file_name),
                 error: reason,
             });
+            failedFileDetails.push({
+                avatar,
+                charName: name,
+                fileName: String(item.file_name),
+                rawCount: 0,
+                hiddenCount: 0,
+                effectiveCount: 0,
+                status: 'error',
+                error: reason,
+            });
         }
 
         if (chatDelayMs > 0 && i < chatList.length - 1) {
@@ -683,14 +801,27 @@ export async function scanSingleCharacter(character, opts = {}) {
             totalFiles: chatList.length,
             succeededFiles: chatRecords.length,
             failedFiles,
+            fileDetails: failedFileDetails,
         };
     }
 
-    const analyzed = analyzeCharacterChats(chatRecords);
+    const analyzed = analyzeCharacterChats(chatRecords, {
+        includeHiddenMessages: currentIncludeHidden,
+    });
+    const fileDetails = [
+        ...(analyzed.fileDetails || []).map((d) => ({
+            avatar,
+            charName: name,
+            ...d,
+        })),
+        ...failedFileDetails,
+    ];
+
     const payload = {
         ...analyzed,
         scannedAt: now,
         scanAlgoVersion: SCAN_ALGO_VERSION,
+        includeHiddenMessages: currentIncludeHidden,
         // Only record successfully fetched files in manifest so failed files retry on next incremental scan
         fileManifest: succeededManifest,
     };
@@ -702,6 +833,7 @@ export async function scanSingleCharacter(character, opts = {}) {
         totalFiles: chatList.length,
         succeededFiles: chatRecords.length,
         failedFiles,
+        fileDetails,
         result: payload,
     };
 }
@@ -752,6 +884,7 @@ export async function scanCharacterWithLock(targetCharacter = null, opts = {}) {
             totalFiles: res.totalFiles || 0,
             succeededFiles: res.succeededFiles || 0,
             failedFiles,
+            fileDetails: res.fileDetails || [],
         });
         scanState.lastCompletedAt = Date.now();
         scanState.lastSummary = res;
@@ -767,6 +900,18 @@ export async function scanCharacterWithLock(targetCharacter = null, opts = {}) {
                     avatar: char.avatar,
                     charName: char.name || char.avatar,
                     fileName: '(聊天列表)',
+                    error: err?.message || String(err),
+                },
+            ],
+            fileDetails: [
+                {
+                    avatar: char.avatar,
+                    charName: char.name || char.avatar,
+                    fileName: '(聊天列表)',
+                    rawCount: 0,
+                    hiddenCount: 0,
+                    effectiveCount: 0,
+                    status: 'error',
                     error: err?.message || String(err),
                 },
             ],
@@ -822,6 +967,7 @@ export async function scanAllCharacters(opts = {}) {
     let totalFiles = 0;
     let succeededFiles = 0;
     const allFailedFiles = [];
+    const allFileDetails = [];
 
     try {
         for (let i = 0; i < validChars.length; i++) {
@@ -847,6 +993,9 @@ export async function scanAllCharacters(opts = {}) {
                     allFailedFiles.push(...res.failedFiles);
                     scanState.errorCount += res.failedFiles.length;
                 }
+                if (Array.isArray(res.fileDetails) && res.fileDetails.length > 0) {
+                    allFileDetails.push(...res.fileDetails);
+                }
                 if (res.skipped) {
                     scanState.skippedCount += 1;
                 } else {
@@ -859,6 +1008,16 @@ export async function scanAllCharacters(opts = {}) {
                     avatar: char.avatar,
                     charName: char.name || char.avatar,
                     fileName: '(聊天列表)',
+                    error: reason,
+                });
+                allFileDetails.push({
+                    avatar: char.avatar,
+                    charName: char.name || char.avatar,
+                    fileName: '(聊天列表)',
+                    rawCount: 0,
+                    hiddenCount: 0,
+                    effectiveCount: 0,
+                    status: 'error',
                     error: reason,
                 });
                 console.warn(`[st-ledger] Failed scanning ${char.avatar}:`, reason);
@@ -875,6 +1034,7 @@ export async function scanAllCharacters(opts = {}) {
             totalFiles,
             succeededFiles,
             failedFiles: allFailedFiles,
+            fileDetails: allFileDetails,
         });
 
         if (!scanState.cancelled) {
@@ -891,6 +1051,7 @@ export async function scanAllCharacters(opts = {}) {
             totalFiles,
             succeededFiles,
             failedFiles: allFailedFiles,
+            fileDetails: allFileDetails,
             completedAt,
         };
         scanState.lastSummary = summary;
