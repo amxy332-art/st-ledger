@@ -209,6 +209,33 @@
     color: var(--st-ledger-ink-muted);
 }
 
+.st-ledger-drawer-toggle {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--st-ledger-ink-secondary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.st-ledger-wand-entry {
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    user-select: none;
+}
+
+.st-ledger-wand-entry i {
+    flex-shrink: 0;
+}
+
+.st-ledger-wand-entry:focus-visible {
+    outline: 1px solid currentColor;
+    outline-offset: -2px;
+}
+
 /* ============================================================================
  * Modal Backdrop & Shell (Opaque High-Legibility Surface)
  * ========================================================================== */

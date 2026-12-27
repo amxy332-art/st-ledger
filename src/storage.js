@@ -36,6 +36,7 @@ export function createDefaultSettings() {
         autoScanOnStartup: true,
         includeHiddenMessages: true,
         uiTheme: 'auto',
+        showWandEntry: true,
     };
 }
 
@@ -263,6 +264,10 @@ function normalizeStore(raw) {
         uiTheme: VALID_UI_THEMES.includes(rawSettings.uiTheme)
             ? rawSettings.uiTheme
             : defaults.uiTheme,
+        showWandEntry:
+            typeof rawSettings.showWandEntry === 'boolean'
+                ? rawSettings.showWandEntry
+                : defaults.showWandEntry,
     };
 
     if (store.lastScanDiagnostics && typeof store.lastScanDiagnostics === 'object') {
@@ -501,7 +506,7 @@ export function getSettings() {
 
 /**
  * Update extension settings and persist.
- * @param {Partial<{ autoScanOnStartup: boolean, includeHiddenMessages: boolean, uiTheme: 'auto'|'parchment'|'obsidian'|'slate' }>} partial
+ * @param {Partial<{ autoScanOnStartup: boolean, includeHiddenMessages: boolean, uiTheme: 'auto'|'parchment'|'obsidian'|'slate', showWandEntry: boolean }>} partial
  */
 export function updateSettings(partial) {
     const store = getStore();
@@ -513,6 +518,9 @@ export function updateSettings(partial) {
     }
     if (typeof partial?.uiTheme === 'string' && VALID_UI_THEMES.includes(partial.uiTheme)) {
         store.settings.uiTheme = partial.uiTheme;
+    }
+    if (typeof partial?.showWandEntry === 'boolean') {
+        store.settings.showWandEntry = partial.showWandEntry;
     }
     saveStore();
     return store.settings;
@@ -888,6 +896,14 @@ export function importLedgerData(input) {
         store.settings.uiTheme === 'auto'
     ) {
         store.settings.uiTheme = rawData.settings.uiTheme;
+    }
+
+    if (
+        rawData.settings &&
+        typeof rawData.settings.showWandEntry === 'boolean' &&
+        store.settings.showWandEntry === true
+    ) {
+        store.settings.showWandEntry = rawData.settings.showWandEntry;
     }
 
     for (const [avatar, incoming] of Object.entries(incomingStore.characters)) {

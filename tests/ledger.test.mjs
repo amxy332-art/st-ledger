@@ -50,6 +50,7 @@ import {
 import {
     detectTavernColorScheme,
     resolveEffectiveUiTheme,
+    syncWandMenuEntry,
 } from '../src/ui.js';
 import {
     deriveAdaptiveThemeTokens,
@@ -1343,6 +1344,147 @@ test('18. Dynamic tavern poster theme v0.2.8: light/dark derivation, 100% key pa
     const fallbackLight = buildTavernPosterTheme({ isLight: true });
     assert.equal(fallbackLight.bg, POSTER_THEMES.parchment.bg);
     assert.equal(fallbackLight.grainLight, false);
+});
+
+test('19. Wand menu entry v0.2.10: showWandEntry persistence, JSON import/export & idempotent mount/remove', () => {
+    // 1. Version bump check
+    const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+    assert.equal(manifest.version, '0.2.10');
+
+    // 2. Default value, updateSettings toggling & invalid type rejection
+    setupMockSTContext([]);
+    assert.equal(getSettings().showWandEntry, true);
+
+    updateSettings({ showWandEntry: false });
+    assert.equal(getSettings().showWandEntry, false);
+
+    updateSettings({ showWandEntry: 'invalid' });
+    assert.equal(getSettings().showWandEntry, false, 'Non-boolean showWandEntry must be ignored');
+
+    // 3. JSON export/import round-trip preserves showWandEntry: false into a fresh store
+    const exported = JSON.stringify(exportLedgerData());
+    setupMockSTContext([]);
+    assert.equal(getSettings().showWandEntry, true);
+    importLedgerData(exported);
+    assert.equal(getSettings().showWandEntry, false, 'Imported backup must restore showWandEntry: false');
+
+    // 4. Legacy backup without showWandEntry defaults cleanly to true
+    setupMockSTContext([]);
+    importLedgerData(JSON.stringify({ meta: { app: 'st-ledger', schemaVersion: 2 }, data: { characters: {} } }));
+    assert.equal(getSettings().showWandEntry, true);
+
+    // 5. Importing legacy backup without showWandEntry keeps explicit local false
+    updateSettings({ showWandEntry: false });
+    importLedgerData(JSON.stringify({ meta: { app: 'st-ledger', schemaVersion: 2 }, data: { characters: {} } }));
+    assert.equal(getSettings().showWandEntry, false);
+
+    // 6. Runtime DOM test of syncWandMenuEntry() idempotency and removal
+    const prevDocument = globalThis.document;
+    try {
+        const makeElement = (tagName) => {
+            const attrs = new Map();
+            const listeners = new Map();
+            const children = [];
+            const el = {
+                tagName: tagName.toUpperCase(),
+                id: '',
+                className: '',
+                innerHTML: '',
+                style: {},
+                children,
+                parentNode: null,
+                setAttribute(name, val) {
+                    attrs.set(name, String(val));
+                },
+                getAttribute(name) {
+                    return attrs.get(name) ?? null;
+                },
+                addEventListener(type, fn) {
+                    if (!listeners.has(type)) listeners.set(type, []);
+                    listeners.get(type).push(fn);
+                },
+                appendChild(child) {
+                    if (child.parentNode) child.parentNode.removeChild(child);
+                    child.parentNode = el;
+                    children.push(child);
+                    return child;
+                },
+                removeChild(child) {
+                    const idx = children.indexOf(child);
+                    if (idx !== -1) {
+                        children.splice(idx, 1);
+                        child.parentNode = null;
+                    }
+                    return child;
+                },
+                remove() {
+                    if (el.parentNode) el.parentNode.removeChild(el);
+                },
+                contains(target) {
+                    return children.includes(target);
+                },
+            };
+            return el;
+        };
+
+        let menuEl = null;
+        globalThis.document = {
+            createElement: makeElement,
+            getElementById(id) {
+                if (id === 'extensionsMenu') return menuEl;
+                if (menuEl) {
+                    return menuEl.children.find((c) => c.id === id) || null;
+                }
+                return null;
+            },
+        };
+
+        // Missing #extensionsMenu skips quietly without throwing
+        setupMockSTContext([]);
+        assert.equal(syncWandMenuEntry(), false);
+
+        // When showWandEntry is true, mounts once and stays idempotent on repeat calls
+        menuEl = makeElement('div');
+        menuEl.id = 'extensionsMenu';
+        assert.equal(syncWandMenuEntry(), true);
+        assert.equal(menuEl.children.length, 1);
+        const mounted = menuEl.children[0];
+        assert.equal(mounted.id, 'st-ledger-wand-entry');
+        assert.ok(mounted.className.includes('list-group-item'));
+        assert.ok(mounted.className.includes('st-ledger-wand-entry'));
+        assert.equal(mounted.getAttribute('role'), 'button');
+        assert.equal(mounted.getAttribute('tabindex'), '0');
+        assert.ok(mounted.innerHTML.includes('fa-book-open'));
+        assert.ok(mounted.innerHTML.includes('Ledger 统计'));
+
+        assert.equal(syncWandMenuEntry(), true);
+        assert.equal(menuEl.children.length, 1, 'syncWandMenuEntry must not duplicate entry');
+
+        // When showWandEntry is false, removes entry from DOM
+        updateSettings({ showWandEntry: false });
+        assert.equal(syncWandMenuEntry(), false);
+        assert.equal(menuEl.children.length, 0);
+
+        // Re-enabling mounts again cleanly
+        updateSettings({ showWandEntry: true });
+        assert.equal(syncWandMenuEntry(), true);
+        assert.equal(menuEl.children.length, 1);
+    } finally {
+        if (prevDocument === undefined) {
+            delete globalThis.document;
+        } else {
+            globalThis.document = prevDocument;
+        }
+    }
+
+    // 7. Static checks on src/ui.js for wand menu container, entry ID, button listener & dual toggles
+    const uiSrc = fs.readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8');
+    assert.ok(uiSrc.includes('#extensionsMenu') || uiSrc.includes("'extensionsMenu'"));
+    assert.ok(uiSrc.includes('st-ledger-wand-entry'));
+    assert.ok(uiSrc.includes('extensionsMenuButton'));
+    assert.ok(uiSrc.includes('st-ledger-drawer-wand-toggle'));
+    assert.ok(uiSrc.includes('st-ledger-wand-toggle'));
+    assert.ok(uiSrc.includes('export function syncWandMenuEntry()'));
 });
 
 

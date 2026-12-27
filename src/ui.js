@@ -58,6 +58,9 @@ export { extractTavernRawPalette };
 
 const DRAWER_ID = 'st-ledger-drawer-root';
 const MODAL_ID = 'st-ledger-modal-backdrop';
+const WAND_ENTRY_ID = 'st-ledger-wand-entry';
+const DRAWER_WAND_TOGGLE_ID = 'st-ledger-drawer-wand-toggle';
+const DATA_WAND_TOGGLE_ID = 'st-ledger-wand-toggle';
 
 const SORT_OPTIONS = [
     { value: 'totalGenerations', label: '累计真实生成' },
@@ -97,6 +100,7 @@ const state = {
 let uiListenersBound = false;
 let drawerMounted = false;
 let chatChangedBound = false;
+let wandButtonBound = false;
 
 let settingsUpdatedBound = false;
 let appliedInlineTokenKeys = [];
@@ -209,6 +213,97 @@ function cycleUiTheme() {
 }
 
 /**
+ * Collapse SillyTavern's extensions (wand) dropdown menu if open.
+ */
+function closeExtensionsMenu() {
+    if (typeof document === 'undefined') return;
+    const menu = document.getElementById('extensionsMenu');
+    if (menu) {
+        menu.style.display = 'none';
+    }
+    const wandBtn = document.getElementById('extensionsMenuButton');
+    if (wandBtn) {
+        wandBtn.classList?.remove('active', 'open');
+        wandBtn.setAttribute?.('aria-expanded', 'false');
+    }
+}
+
+/**
+ * Keep both wand-entry visibility checkboxes (drawer & Tab 4) synchronized with persisted settings.
+ */
+function syncWandEntryToggles() {
+    if (typeof document === 'undefined') return;
+    const checked = getSettings().showWandEntry !== false;
+    const drawerToggle = document.getElementById(DRAWER_WAND_TOGGLE_ID);
+    if (drawerToggle) drawerToggle.checked = checked;
+    const dataToggle = document.getElementById(DATA_WAND_TOGGLE_ID);
+    if (dataToggle) dataToggle.checked = checked;
+}
+
+/**
+ * Handle toggling showWandEntry from either the drawer or Tab 4.
+ * @param {boolean} checked
+ */
+function handleWandEntryToggleChange(checked) {
+    updateSettings({ showWandEntry: Boolean(checked) });
+    syncWandMenuEntry();
+    syncWandEntryToggles();
+}
+
+/**
+ * Idempotently mount or remove the Ledger shortcut entry inside SillyTavern's wand menu (#extensionsMenu).
+ * Quietly skips if #extensionsMenu is absent.
+ * @returns {boolean} true if the entry is currently mounted, false otherwise.
+ */
+export function syncWandMenuEntry() {
+    if (typeof document === 'undefined') return false;
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu) return false;
+
+    const show = getSettings().showWandEntry !== false;
+    const existing = document.getElementById(WAND_ENTRY_ID);
+
+    if (!show) {
+        if (existing) existing.remove();
+        return false;
+    }
+
+    if (existing) {
+        if (typeof menu.contains === 'function' && !menu.contains(existing)) {
+            menu.appendChild(existing);
+        }
+        return true;
+    }
+
+    const entry = document.createElement('div');
+    entry.id = WAND_ENTRY_ID;
+    entry.className = 'list-group-item flex-container flexGap5 interactable st-ledger-wand-entry';
+    entry.setAttribute('tabindex', '0');
+    entry.setAttribute('role', 'button');
+    entry.setAttribute('title', '打开 Ledger 聊天统计账本');
+    entry.innerHTML = '<i class="fa-solid fa-book-open"></i><span>Ledger 统计</span>';
+
+    const activate = (e) => {
+        if (e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+        closeExtensionsMenu();
+        openModal();
+    };
+
+    entry.addEventListener('click', activate);
+    entry.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+            activate(e);
+        }
+    });
+
+    menu.appendChild(entry);
+    return true;
+}
+
+/**
  * Mount the Extensions Drawer entry and bind global modal, sync, and CHAT_CHANGED listeners.
  */
 export function initUI() {
@@ -240,6 +335,8 @@ export function initUI() {
     if (!uiListenersBound) {
         onStoreChange(() => {
             applyUiTheme();
+            syncWandMenuEntry();
+            syncWandEntryToggles();
             updateDrawerSummary();
             updateHeaderSyncStatus();
             if (state.isOpen) {
@@ -281,6 +378,19 @@ export function initUI() {
 
         uiListenersBound = true;
     }
+
+    if (!wandButtonBound && typeof document !== 'undefined') {
+        const wandBtn = document.getElementById('extensionsMenuButton');
+        if (wandBtn) {
+            wandBtn.addEventListener('click', () => {
+                syncWandMenuEntry();
+            });
+            wandButtonBound = true;
+        }
+    }
+
+    syncWandMenuEntry();
+    syncWandEntryToggles();
 }
 
 /**
@@ -316,6 +426,7 @@ function mountDrawerEntry() {
     const wrapper = document.createElement('div');
     wrapper.id = DRAWER_ID;
     wrapper.className = 'st-ledger-drawer';
+    const showWand = getSettings().showWandEntry !== false;
     wrapper.innerHTML = `
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
@@ -329,6 +440,15 @@ function mountDrawerEntry() {
                     <i class="fa-solid fa-chart-simple"></i>
                     <span>打开统计面板</span>
                 </button>
+                <label class="st-ledger-drawer-toggle">
+                    <input
+                        type="checkbox"
+                        id="${DRAWER_WAND_TOGGLE_ID}"
+                        class="st-ledger-checkbox"
+                        ${showWand ? 'checked' : ''}
+                    />
+                    <span>在魔法棒菜单显示快捷入口</span>
+                </label>
             </div>
         </div>
     `;
@@ -336,6 +456,9 @@ function mountDrawerEntry() {
     container.appendChild(wrapper);
 
     wrapper.querySelector('#st-ledger-open-btn')?.addEventListener('click', () => openModal());
+    wrapper.querySelector(`#${DRAWER_WAND_TOGGLE_ID}`)?.addEventListener('change', (e) => {
+        handleWandEntryToggleChange(e.target.checked);
+    });
     wrapper.querySelector('#st-ledger-drawer-sync')?.addEventListener('click', (e) => {
         if (e.target.closest('#st-ledger-drawer-stop')) {
             cancelScan();
@@ -1766,6 +1889,16 @@ function renderDataTab(container) {
                 <span>计入已隐藏楼层（兼容 <code>/hide</code> 与记忆总结扩展自动隐藏的旧章节）</span>
             </label>
 
+            <label class="st-ledger-toggle-row">
+                <input
+                    type="checkbox"
+                    id="${DATA_WAND_TOGGLE_ID}"
+                    class="st-ledger-checkbox"
+                    ${settings.showWandEntry !== false ? 'checked' : ''}
+                />
+                <span>在魔法棒菜单显示快捷入口</span>
+            </label>
+
             <div class="st-ledger-actions-row">
                 <button type="button" class="st-ledger-btn st-ledger-btn-primary" id="st-ledger-scan-current" ${scan.running ? 'disabled' : ''}>
                     扫描当前角色
@@ -1857,6 +1990,10 @@ function renderDataTab(container) {
             text: '已更新隐藏楼层统计设置，点击「全角色增量同步」或「扫描当前角色」即可按新口径重新计算。',
         };
         renderModalBody();
+    });
+
+    container.querySelector(`#${DATA_WAND_TOGGLE_ID}`)?.addEventListener('change', (e) => {
+        handleWandEntryToggleChange(e.target.checked);
     });
 
     container.querySelector('#st-ledger-scan-current')?.addEventListener('click', async () => {
